@@ -7,14 +7,26 @@ export const publicSession = (stored?: StoredSession): AuthSession => stored ? {
   status: 'authenticated', expiresAt: stored.expiresAt, identity: structuredClone(stored.identity),
 } : { status: 'signed-out' }
 
+async function sameLogin(current: StoredSession, owner: StoredSession) {
+  if (current.version === owner.version) return true
+  // Rotation keeps the proof key. A subsequent login always creates a different key.
+  const [latest, original] = await Promise.all([current, owner].map(({ key }) => crypto.subtle.exportKey('jwk', key.publicKey)))
+  return latest.x === original.x && latest.y === original.y
+}
+
 export function createSessions(repository: SessionRepository, locks: LockManager,
   oauth: ReturnType<typeof oauthClient>, now: () => number, publish: (session: AuthSession) => void) {
-  const locked = async <T>(fn: () => Promise<T>): Promise<T> => await locks.request('q1travel.oauth:' + repository.name, fn)
+  const lockName = 'q1travel.oauth:' + repository.name
+  const locked = async <T>(fn: () => Promise<T>): Promise<T> => await locks.request(lockName, fn)
   const renewals = new Map<string, Promise<StoredSession | undefined>>()
 
   async function clear() {
-    await repository.clear()
-    publish(publicSession())
+    try { await repository.clear() }
+    finally { publish(publicSession()) }
+  }
+
+  async function clearAfterFailure() {
+    try { await clear() } catch { /* Preserve the terminal error after notifying observers. */ }
   }
 
   async function usable(record: SessionRecord | undefined) {
@@ -39,7 +51,7 @@ export function createSessions(repository: SessionRepository, locks: LockManager
       return next
     } catch (error) {
       // Even if deleting the claim fails, a restarted worker cannot replay the spent token.
-      await clear()
+      await clearAfterFailure()
       if (error instanceof AppAuthorizationError &&
         [AuthErrorCode.nonceChallenge, AuthErrorCode.oauthInvalidGrant].some((code) => code === error.code)) throw error
       throw new AppAuthorizationError(AuthErrorCode.reauthorizationRequired)
@@ -65,11 +77,12 @@ export function createSessions(repository: SessionRepository, locks: LockManager
 
   return {
     current,
-    async commit(session: StoredSession, assertCurrent: () => void) {
-      await locked(async () => {
-        assertCurrent()
+    async commit(session: StoredSession, signal: AbortSignal, onCommitted: () => void) {
+      await locks.request(lockName, { signal }, async () => {
+        signal.throwIfAborted()
         await repository.write(session)
-        try { assertCurrent() } catch (error) { await clear(); throw error }
+        try { signal.throwIfAborted() } catch (error) { await clear(); throw error }
+        onCommitted()
         publish(publicSession(session))
       })
     },
@@ -103,15 +116,18 @@ export function createSessions(repository: SessionRepository, locks: LockManager
         throw error
       }
     },
-    async logout() {
+    async logout(owner?: StoredSession) {
       await locked(async () => {
         let current: StoredSession | undefined
         try { current = await usable(await repository.read()) }
-        catch (error) { await clear(); throw error }
-        if (current) {
+        catch (error) { await clearAfterFailure(); throw error }
+        if (current && (!owner || await sameLogin(current, owner))) {
           try { await oauth.revoke(current, current.key) }
-          catch { throw new AppAuthorizationError(AuthErrorCode.revocationUnconfirmed) }
-          finally { await clear() }
+          catch {
+            await clearAfterFailure()
+            throw new AppAuthorizationError(AuthErrorCode.revocationUnconfirmed)
+          }
+          await clear()
         }
       })
       return publicSession()

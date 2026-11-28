@@ -57,7 +57,7 @@ export function oauthClient(config: ResolvedAuthConfig, signed: SignedFetch, now
       !Number.isSafeInteger(data.expires_in) || data.expires_in <= 0 ||
       (data.scope !== undefined && typeof data.scope !== 'string')) throw invalid()
     const expires = new Date(issuedAt + data.expires_in * 1000)
-    const scopes: string[] = data.scope ? data.scope.split(' ') : []
+    const scopes: string[] = data.scope === undefined ? [...allowed] : data.scope === '' ? [] : data.scope.split(' ')
     if (!Number.isFinite(expires.getTime()) || scopes.some((scope) => !allowed.includes(scope))) throw invalid()
     return { accessToken: data.access_token, refreshToken: data.refresh_token, expiresAt: expires.toISOString(), scopes }
   }

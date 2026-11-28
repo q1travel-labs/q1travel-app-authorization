@@ -21,23 +21,41 @@ async function proof(key: CryptoKeyPair, url: string, method: string, time: numb
   return input + '.' + encodeBase64Url(new Uint8Array(signature))
 }
 
+function hasNonceChallenge(header: string): boolean {
+  // A comma outside a quoted string can introduce either a scheme or its next parameter.
+  const members = /((?:[^",]|"(?:[^"\\]|\\.)*")*)(?:,|$)/gyu
+  let dpop = false
+  while (members.lastIndex < header.length) {
+    const entry = members.exec(header)
+    if (!entry) return false
+    let parameter = entry[1].trim()
+    const scheme = /^([^\s=]+)(?:[ \t]+([^= \t].*))?$/u.exec(parameter)
+    if (scheme) {
+      dpop = scheme[1].toLowerCase() === 'dpop'
+      parameter = scheme[2] ?? ''
+    }
+    const error = /^error[ \t]*=[ \t]*(?:"([^"]*)"|([^\s"]+))$/iu.exec(parameter)
+    if (dpop && (error?.[1] ?? error?.[2]) === 'use_dpop_nonce') return true
+  }
+  return false
+}
+
 async function challenged(response: Response, server: 'as' | 'rs'): Promise<boolean> {
   if (server === 'as') {
     if (response.status !== 400) return false
     const body = await response.clone().json().catch(() => null)
     return body?.error === 'use_dpop_nonce'
   }
-  const challenge = response.headers.get('WWW-Authenticate') ?? ''
-  return response.status === 401 && /^DPoP\s/i.test(challenge) &&
-    /(?:^DPoP\s+|,\s*)error\s*=\s*"use_dpop_nonce"(?:\s*,|\s*$)/i.test(challenge)
+  return response.status === 401 && hasNonceChallenge(response.headers.get('WWW-Authenticate') ?? '')
 }
 
 export function createSignedFetch(fetch: typeof globalThis.fetch, now: () => number) {
   const nonces: Partial<Record<'as' | 'rs', string>> = {}
   return async (server: 'as' | 'rs', key: CryptoKeyPair, request: Request, accessToken?: string): Promise<Response> => {
+    let proofNonce = nonces[server]
     for (let attempt = 0; ; attempt++) {
       const headers = new Headers(request.headers)
-      headers.set('DPoP', await proof(key, request.url, request.method, now(), nonces[server], accessToken))
+      headers.set('DPoP', await proof(key, request.url, request.method, now(), proofNonce, accessToken))
       if (accessToken) headers.set('Authorization', 'DPoP ' + accessToken)
       let response: Response
       try {
@@ -50,6 +68,7 @@ export function createSignedFetch(fetch: typeof globalThis.fetch, now: () => num
       if (!await challenged(response, server)) return response
       void response.body?.cancel().catch(() => undefined)
       if (!nonce || attempt > 0) throw new AppAuthorizationError(AuthErrorCode.nonceChallenge)
+      proofNonce = nonce
     }
   }
 }

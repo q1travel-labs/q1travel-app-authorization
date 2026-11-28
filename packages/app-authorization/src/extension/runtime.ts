@@ -7,7 +7,7 @@ import { createProofKey, createSignedFetch } from './dpop.js'
 import { isInvalidToken, oauthClient, resourceRequest, type FetchPort } from './http.js'
 import type { AuthFlowLauncher, AuthRuntimeChromePort, ChromePort } from './ports.js'
 import { createSessions, publicSession } from './sessions.js'
-import { SessionRepository, sessionNamespace, type StoredTransaction, type TokenGrant } from './storage.js'
+import { SessionRepository, sessionNamespace, type StoredSession, type StoredTransaction, type TokenGrant } from './storage.js'
 import { browserCryptoPort } from './webCrypto.js'
 
 export interface AuthRuntime {
@@ -26,6 +26,16 @@ export interface AuthRuntimeOptions {
   readonly launcher?: AuthFlowLauncher
 }
 
+interface CompletionState {
+  acquired?: boolean
+  committed?: StoredSession
+}
+
+export type ResumeCallback = (url: string, transaction: StoredTransaction) => {
+  result: Promise<AuthSession>
+  cancel(waitForExchange?: boolean): Promise<void>
+}
+
 export interface AuthRuntimeDependencies extends AuthRuntimeOptions {
   readonly chrome: AuthRuntimeChromePort & { readonly identity?: ChromePort['identity'] }
   readonly fetch: FetchPort
@@ -35,7 +45,7 @@ export interface AuthRuntimeDependencies extends AuthRuntimeOptions {
   readonly locks?: LockManager
   readonly verifyOnStartup?: boolean
   readonly allowWebRedirect?: boolean
-  readonly installResumeHandler?: (handler: (callback: string, transaction: StoredTransaction) => Promise<AuthSession>, cancel: () => Promise<void>) => void
+  readonly installResumeHandler?: (handler: ResumeCallback) => void
 }
 
 export function requireServiceWorker() {
@@ -83,22 +93,18 @@ export function createAuthRuntimeWithDependencies(input: AuthConfig, options: Au
   const context = options.authorizationContextPort
   let attempt = new AbortController()
   const newAttempt = () => {
-    attempt.abort()
+    attempt.abort(interrupted())
     attempt = new AbortController()
     return attempt.signal
   }
   const check = (signal: AbortSignal) => { if (signal.aborted) throw interrupted() }
 
-  let hookInProgress = false
-  let resumed: Promise<AuthSession> | undefined
   async function assertContext(transaction: StoredTransaction, phase: 'beforeExchange' | 'beforeSessionCommit', signal: AbortSignal) {
     if (!context) return
-    hookInProgress = true
-    try { await untilCancelled(assertAuthorizationContext(context, transaction.authorizationContextToken, phase), signal) }
-    finally { hookInProgress = false }
+    await untilCancelled(assertAuthorizationContext(context, transaction.authorizationContextToken, phase), signal)
   }
 
-  async function complete(callback: string, transaction: StoredTransaction, signal: AbortSignal) {
+  async function complete(callback: string, transaction: StoredTransaction, signal: AbortSignal, state?: CompletionState) {
     const code = validateAuthorizationCallback(callback, config.redirectUri, transaction.state, config.issuer)
     const key = await createProofKey()
     check(signal)
@@ -107,12 +113,15 @@ export function createAuthRuntimeWithDependencies(input: AuthConfig, options: Au
       await assertContext(transaction, 'beforeExchange', signal)
       check(signal)
       grant = await oauth.exchange(code, transaction.codeVerifier, key)
+      if (state) state.acquired = true
       check(signal)
-      const identity = await oauth.identity(grant, key)
+      const identity = await untilCancelled(oauth.identity(grant, key, signal), signal)
       check(signal)
       await assertContext(transaction, 'beforeSessionCommit', signal)
       const stored = { ...grant, identity, key, version: crypto.randomUUID() }
-      await sessions.commit(stored, () => check(signal))
+      await sessions.commit(stored, signal, () => {
+        if (state) state.committed = stored
+      })
       return publicSession(stored)
     } catch (error) {
       if (grant) {
@@ -158,14 +167,24 @@ export function createAuthRuntimeWithDependencies(input: AuthConfig, options: Au
 
   let pending: Promise<AuthSession> | undefined
   options.installResumeHandler?.((callback, transaction) => {
-    resumed = complete(callback, transaction, newAttempt())
-    return resumed
-  }, async () => {
-    const settling = hookInProgress && resumed
+    const state: CompletionState = {}
     newAttempt()
-    if (settling) await settling.catch((error) => {
-      if (!(error instanceof AppAuthorizationError && error.code === AuthErrorCode.interactionCancelled)) throw error
-    })
+    const controller = attempt
+    const result = complete(callback, transaction, controller.signal, state)
+    let cancellation: Promise<void> | undefined
+    async function compensate(waitForExchange: boolean) {
+      controller.abort(interrupted())
+      if (state.committed) {
+        await sessions.logout(state.committed)
+        return
+      }
+      if (!state.acquired && !waitForExchange) return
+      try { await result } catch (error) {
+        if (error instanceof AppAuthorizationError && error.code === AuthErrorCode.revocationUnconfirmed) throw error
+        return
+      }
+    }
+    return { result, cancel: (waitForExchange = false) => cancellation ??= compensate(waitForExchange) }
   })
   return Object.freeze<AuthRuntime>({
     ready: () => startup,

@@ -22,7 +22,15 @@ export function browserPorts(registration = config, webRedirect = false) {
     queues.set(name, pending.then(() => undefined, () => undefined))
     return pending
   })
-  const locks = { request } as unknown as LockManager
+  const locks = {
+    request(name: string, options: LockOptions | (() => Promise<unknown>), callback?: () => Promise<unknown>) {
+      if (typeof options === 'function') return request(name, options)
+      return request(name, async () => {
+        options.signal?.throwIfAborted()
+        return callback!()
+      })
+    },
+  } as LockManager
   const repository = new SessionRepository(sessionNamespace(resolveAuthConfig(registration, webRedirect)), database)
   async function seed(overrides: Partial<StoredSession> = {}) {
     const session: StoredSession = {
