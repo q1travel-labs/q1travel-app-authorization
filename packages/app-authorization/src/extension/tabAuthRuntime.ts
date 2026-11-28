@@ -2,18 +2,18 @@ import { isAuthorizationContextToken, prepareAuthorizationContext, type Authoriz
 import type { AuthorizationSourceMetadata } from './ports.js'
 import { validateAuthorizationCallback } from '../core/callback.js'
 import { resolveAuthConfig, type AuthConfig } from '../core/config.js'
-import { browserCryptoPort, createAuthorizationRequest, type CryptoPort } from '../core/pkce.js'
+import { browserCryptoPort } from './webCrypto.js'
+import { createAuthorizationRequest, type CryptoPort } from '../core/pkce.js'
 import { AppAuthorizationError, AuthErrorCode, type AuthSession } from '../core/types.js'
 import { installRuntime } from './listener.js'
 import { serializeError } from './protocol.js'
-import { createAuthRuntimeWithDependencies, type AuthRuntime } from './runtime.js'
+import { createAuthRuntimeWithDependencies, requireServiceWorker, type AuthRuntime, type ResumeCallback } from './runtime.js'
 import type { FetchPort } from './http.js'
 import type { StoredTransaction } from './storage.js'
 import type { AuthTab, ExternalCallbackSender, TabAuthChromePort } from './tabAuthPorts.js'
 
 export const TAB_AUTH_CALLBACK = 'q1travel.appAuthorization.callback.v1'
-const LEGACY_KEY = 'q1travel.appAuthorization.tabTransaction.v1'
-const CONTEXT_KEY = 'q1travel.appAuthorization.tabTransaction.v2'
+const KEY = 'q1travel.oauth.tabTransaction'
 const ALARM = 'q1travel.appAuthorization.tabTimeout.v1'
 const opaque = /^[A-Za-z0-9_-]{43}$/u
 const id = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0
@@ -42,15 +42,20 @@ export interface AdjacentTabAuthRuntimeDependencies extends AdjacentTabAuthRunti
   readonly fetch: FetchPort
   readonly crypto?: CryptoPort
   readonly now?: () => number
+  readonly database?: IDBFactory
+  readonly locks?: LockManager
   readonly verifyOnStartup?: boolean
 }
 
 export const createAdjacentTabAuthRuntime = (
   config: AuthConfig,
   options: AdjacentTabAuthRuntimeOptions,
-): AuthRuntime => createAdjacentTabAuthRuntimeWithDependencies(config, {
-  ...options, fetch: globalThis.fetch.bind(globalThis), verifyOnStartup: true,
-})
+): AuthRuntime => {
+  requireServiceWorker()
+  return createAdjacentTabAuthRuntimeWithDependencies(config, {
+    ...options, fetch: globalThis.fetch.bind(globalThis), verifyOnStartup: true,
+  })
+}
 
 export const createAdjacentTabAuthRuntimeWithDependencies = (
   input: AuthConfig,
@@ -64,13 +69,11 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
   }
   const { chrome } = options
   const storage = chrome.storage.session
-  const KEY = options.authorizationContextPort ? CONTEXT_KEY : LEGACY_KEY
   const now = options.now ?? Date.now
-  let cancelResume!: () => Promise<void>
-  let resume!: (callback: string, transaction: StoredTransaction) => Promise<AuthSession>
+  let resume!: ResumeCallback
   const base = createAuthRuntimeWithDependencies(input, {
     ...options, allowWebRedirect: true,
-    installResumeHandler: (handler, cancel) => { resume = handler; cancelResume = cancel },
+    installResumeHandler: (handler) => { resume = handler },
   })
   let tail = Promise.resolve()
   const serial = <T>(operation: () => Promise<T>): Promise<T> => {
@@ -112,12 +115,8 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
   let generation = 0
   let knownAuthTabId: number | null = null
   let closingTabId: number | null = null
-  let completionCancellation: Promise<void> | null = null
-  const cancelCompletion = () => {
-    completionCancellation ??= cancelResume()
-    return completionCancellation
-  }
-  const cleanup = async (transaction: TabTransaction, restoreFocus: boolean, storageKey = KEY) => {
+  let active: ReturnType<ResumeCallback> | undefined
+  const cleanup = async (transaction: TabTransaction, restoreFocus: boolean) => {
     if (transaction.authTabId !== null) {
       const tabs = await chrome.tabs.query({})
       const auth = tabs.find((tab) => tab.id === transaction.authTabId)
@@ -141,30 +140,23 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
       }
     }
     await chrome.alarms.clear(ALARM)
-    await storage.remove(storageKey)
+    await storage.remove(KEY)
     knownAuthTabId = null
   }
-  const terminate = async (transaction: TabTransaction, error: unknown) => {
+  const terminate = async (transaction: TabTransaction, error: unknown, waitForExchange = false) => {
     generation += 1
-    try { await cancelCompletion() } catch (failure) { error = failure }
+    try { await active?.cancel(waitForExchange) } catch (failure) { error = failure }
+    active = undefined
     const terminalError = error instanceof AppAuthorizationError ? error : fail()
     waiters?.reject(terminalError)
     waiters = null
-    await cleanup(transaction, false)
+    try { await cleanup(transaction, false) } catch (failure) {
+      if (terminalError.code !== AuthErrorCode.revocationUnconfirmed) throw failure
+    }
     return terminalError
   }
   const startup = serial(async () => {
     await storage.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
-    const incompatibleKey = options.authorizationContextPort ? LEGACY_KEY : CONTEXT_KEY
-    const incompatible = (await storage.get(incompatibleKey))[incompatibleKey]
-    if (incompatible !== undefined) {
-      let old: TabTransaction | null = null
-      try { old = parse(incompatible, !options.authorizationContextPort) } catch { /* Invalid records cannot prove tab ownership. */ }
-      if (old) {
-        try { await cleanup(old, false, incompatibleKey) } catch { /* Never close a tab whose ownership changed. */ }
-      }
-      await storage.remove(incompatibleKey)
-    }
     let transaction: TabTransaction | null
     try { transaction = await load() } catch { return }
     if (!transaction) return
@@ -188,14 +180,15 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
 
   // Register synchronously at construction so Chrome can wake a suspended MV3 worker.
   chrome.runtime.onMessageExternal.addListener((message, sender, respond) => {
-    if (!record(message) || Object.keys(message).length !== 2 ||
+    if (!record(message) || Object.keys(message).length !== 4 || message.clientId !== config.clientId ||
+      message.extensionId !== chrome.runtime.id ||
       message.type !== TAB_AUTH_CALLBACK || typeof message.callbackUrl !== 'string' ||
-      message.callbackUrl.length > 2_048 || !trustedSender(sender, message.callbackUrl)) return
+      !trustedSender(sender, message.callbackUrl)) return
     const callbackUrl = message.callbackUrl
     const requestedGeneration = generation
     let claimed: TabTransaction | null = null
     let expectedGeneration = generation
-    let committed = false
+    let completion: ReturnType<ResumeCallback> | undefined
     void serial(async () => {
       await startup
       const transaction = await load()
@@ -204,9 +197,9 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
       const auth = (await chrome.tabs.query({})).find((tab) => tab.id === transaction.authTabId)
       if (!auth || auth.openerTabId !== transaction.sourceTabId) throw fail()
       try {
-        validateAuthorizationCallback(callbackUrl, config.redirectUri, transaction.state)
+        validateAuthorizationCallback(callbackUrl, config.redirectUri, transaction.state, config.issuer)
       } catch (error) {
-        if (error instanceof AppAuthorizationError && error.code === AuthErrorCode.authorizationDenied) {
+        if (error instanceof AppAuthorizationError && [AuthErrorCode.authorizationDenied, AuthErrorCode.oauthInvalidRequest].some((code) => code === error.code)) {
           await terminate(transaction, error)
         }
         throw error
@@ -218,29 +211,31 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
       return transaction
     }).then(async (transaction) => {
       if (expectedGeneration !== generation) throw cancel()
-      const session = await bounded(resume(callbackUrl, transaction), transaction.expiresAt)
-      committed = true
+      const exchange = resume(callbackUrl, transaction)
+      completion = active = exchange
+      const session = await bounded(exchange.result, transaction.expiresAt, () => exchange.cancel(true))
       await serial(async () => {
         const current = await load()
         if (expectedGeneration !== generation || current?.state !== transaction.state ||
           current.phase !== 'exchanging') throw cancel()
         await cleanup(transaction, true)
         if (expectedGeneration !== generation) throw cancel()
+        active = undefined
         waiters?.accept(session)
         waiters = null
       })
       respond({ ok: true })
     }).catch(async (error) => {
-      if (committed && expectedGeneration === generation) {
-        try { await base.logout() } catch { /* Local logout still clears the committed session. */ }
-      }
+      try { await completion?.cancel() } catch (failure) { error = failure }
       if (claimed) {
         try {
           await serial(async () => {
             const current = await load()
             if (current && claimed && current.state === claimed.state) error = await terminate(current, error)
           })
-        } catch { error = fail() }
+        } catch {
+          if (!(error instanceof AppAuthorizationError && error.code === AuthErrorCode.revocationUnconfirmed)) error = fail()
+        }
       }
       respond({ ok: false, error: serializeError(error) })
     })
@@ -250,7 +245,7 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
     if (tabId === closingTabId) return
     if (tabId === knownAuthTabId) {
       generation += 1
-      void cancelCompletion().catch(() => undefined)
+      void active?.cancel().catch(() => undefined)
     }
     void serial(async () => {
       await startup
@@ -263,14 +258,17 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
     void serial(async () => {
       await startup
       const transaction = await load()
-      if (transaction && transaction.expiresAt <= now()) await terminate(transaction, cancel())
+      if (transaction && transaction.expiresAt <= now()) await terminate(transaction, cancel(), true)
     }).catch(() => undefined)
   })
 
-  const bounded = async <T>(operation: Promise<T>, expiresAt: number): Promise<T> => {
+  const bounded = async <T>(operation: Promise<T>, expiresAt: number, onTimeout?: () => Promise<void>): Promise<T> => {
     let timer: ReturnType<typeof setTimeout> | undefined
     const timeout = new Promise<never>((_accept, reject) => {
-      timer = setTimeout(() => reject(cancel()), Math.max(0, Math.min(10_000, expiresAt - now())))
+      timer = setTimeout(() => {
+        void onTimeout?.().catch(() => undefined)
+        reject(cancel())
+      }, Math.max(0, Math.min(10_000, expiresAt - now())))
     })
     try { return await Promise.race([operation, timeout]) }
     finally { if (timer !== undefined) clearTimeout(timer) }
@@ -295,6 +293,7 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
           return
         } else throw fail()
       }
+      await base.logout()
       const source = await sourcePromise
       assertCurrentGeneration()
       if (!id(source.id) || !id(source.windowId) || !id(source.index) ||
@@ -340,9 +339,11 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
         throw error
       }
     }).catch(async (error) => {
-      const sanitized = error instanceof AppAuthorizationError ? error : fail()
+      let sanitized = error instanceof AppAuthorizationError ? error : fail()
       if (options.authorizationContextPort && expectedGeneration === generation) {
-        try { await base.logout() } catch { /* Logout clears local state even when remote revocation fails. */ }
+        try { await base.logout() } catch (failure) {
+          if (failure instanceof AppAuthorizationError && failure.code === AuthErrorCode.revocationUnconfirmed) sanitized = failure
+        }
       }
       operationWaiters.reject(sanitized)
       if (waiters === operationWaiters) waiters = null
@@ -360,7 +361,7 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
       return sourceKey === loginSource ? loginInFlight : Promise.reject(cancel())
     }
     loginSource = sourceKey
-    completionCancellation = null
+    active = undefined
     const expectedGeneration = ++generation
     const expiresAt = now() + timeoutMs
     let sourcePromise: Promise<AuthTab>
@@ -380,7 +381,8 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
     async logout() {
       generation += 1
       // Fence token exchange immediately, before waiting behind the callback queue.
-      const logout = base.logout()
+      const cancellation = active?.cancel().catch(() => undefined)
+      const logout = Promise.resolve(cancellation).then(() => base.logout())
       await serial(async () => {
         await startup
         const transaction = await load()
