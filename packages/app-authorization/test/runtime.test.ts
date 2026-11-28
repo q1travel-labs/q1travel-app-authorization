@@ -187,6 +187,23 @@ describe('后台会话', () => {
     expect(h.fetch).not.toHaveBeenCalled()
   })
 
+  it.each(['oauth_invalid_grant', 'use_dpop_nonce'])(
+    'Given 刷新终态 %s / When 存储删除失败 / Then 仍广播退出并保留原错误码', async (code) => {
+      const h = harness()
+      const worker = h.create()
+      await worker.login()
+      const publish = vi.fn()
+      worker.onSessionChange(publish)
+      h.fetch.mockResolvedValueOnce(jsonResponse({ error: code === 'oauth_invalid_grant' ? 'invalid_grant' : code }, 400))
+      vi.spyOn(SessionRepository.prototype, 'clear').mockRejectedValueOnce(new AppAuthorizationError(AuthErrorCode.storageUnavailable))
+      await expect(worker.refresh()).rejects.toMatchObject({ code, retryable: false })
+      expect(publish).toHaveBeenCalledExactlyOnceWith(signedOut)
+      h.fetch.mockClear()
+      expect(await h.create().refresh()).toEqual(signedOut)
+      expect(h.fetch).not.toHaveBeenCalled()
+    },
+  )
+
   it('Given 领用标记落盘失败 / When 刷新 / Then 未发令牌请求且保留可用会话', async () => {
     const h = harness()
     const worker = h.create()

@@ -6,8 +6,8 @@ import { assertAuthorizationContext, prepareAuthorizationContext, type Authoriza
 import { createProofKey, createSignedFetch } from './dpop.js'
 import { isInvalidToken, oauthClient, resourceRequest, type FetchPort } from './http.js'
 import type { AuthFlowLauncher, AuthRuntimeChromePort, ChromePort } from './ports.js'
-import { createSessions, publicSession } from './sessions.js'
-import { SessionRepository, sessionNamespace, type StoredSession, type StoredTransaction, type TokenGrant } from './storage.js'
+import { createSessions, publicSession, type LoginOwner } from './sessions.js'
+import { SessionRepository, sessionNamespace, type StoredTransaction, type TokenGrant } from './storage.js'
 import { browserCryptoPort } from './webCrypto.js'
 
 export interface AuthRuntime {
@@ -28,7 +28,7 @@ export interface AuthRuntimeOptions {
 
 interface CompletionState {
   acquired?: boolean
-  committed?: StoredSession
+  committed?: LoginOwner
 }
 
 export type ResumeCallback = (url: string, transaction: StoredTransaction) => {
@@ -120,7 +120,7 @@ export function createAuthRuntimeWithDependencies(input: AuthConfig, options: Au
       await assertContext(transaction, 'beforeSessionCommit', signal)
       const stored = { ...grant, identity, key, version: crypto.randomUUID() }
       await sessions.commit(stored, signal, () => {
-        if (state) state.committed = stored
+        if (state) state.committed = { version: stored.version, publicKey: key.publicKey }
       })
       return publicSession(stored)
     } catch (error) {

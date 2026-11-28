@@ -146,6 +146,7 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
   const terminate = async (transaction: TabTransaction, error: unknown, waitForExchange = false) => {
     generation += 1
     try { await active?.cancel(waitForExchange) } catch (failure) { error = failure }
+    active = undefined
     const terminalError = error instanceof AppAuthorizationError ? error : fail()
     waiters?.reject(terminalError)
     waiters = null

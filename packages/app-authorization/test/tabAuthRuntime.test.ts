@@ -296,7 +296,7 @@ it('Given 合法拒绝回调附有说明 / When dashboard 投递 / Then 关闭�
   expect(h.fetch).not.toHaveBeenCalled()
 })
 
-it.each(['before-write', 'after-write', 'revocation-fails', 'rotated'] as const)(
+it.each(['before-write', 'after-write', 'revocation-fails', 'rotated', 'new-login'] as const)(
   'Given 回调等待提交 %s / When 期限到达 / Then 回执与登录报告同一终态并撤销当前令牌', async (phase) => {
     const h = harness()
     const runtime = h.create()
@@ -331,6 +331,7 @@ it.each(['before-write', 'after-write', 'revocation-fails', 'rotated'] as const)
         h.fetch.mockResolvedValueOnce(jsonResponse({ ...grant, refresh_token: 'rotated-refresh' }))
         await runtime.refresh()
       }
+      if (phase === 'new-login') await h.seed({ refreshToken: 'other-login' })
       if (phase === 'revocation-fails') h.fetch.mockRejectedValueOnce(new Error('offline'))
       await vi.advanceTimersByTimeAsync(1_000)
       if (phase === 'before-write') release()
@@ -338,12 +339,17 @@ it.each(['before-write', 'after-write', 'revocation-fails', 'rotated'] as const)
       expect(await reply).toMatchObject({ ok: false, error: { code } })
       expect(await login).toMatchObject({ code })
       if (phase === 'before-write') expect(publish).not.toHaveBeenCalled()
-      else expect(publish).toHaveBeenLastCalledWith({ status: 'signed-out' })
+      else if (phase !== 'new-login') expect(publish).toHaveBeenLastCalledWith({ status: 'signed-out' })
       const revokes = h.fetch.mock.calls.filter(([url]) => String(url).endsWith('/revoke'))
+      expect(h.storage.values[key]).toBeUndefined()
+      if (phase === 'new-login') {
+        expect(revokes).toHaveLength(0)
+        expect(await h.repository.read()).toHaveProperty('refreshToken', 'other-login')
+        return
+      }
       expect(revokes).toHaveLength(1)
       expect(new URLSearchParams(String(revokes[0][1]?.body)).get('token'))
         .toBe(phase === 'rotated' ? 'rotated-refresh' : grant.refresh_token)
-      expect(h.storage.values[key]).toBeUndefined()
       expect(await h.restart().restore()).toEqual({ status: 'signed-out' })
     } finally { release() }
   },

@@ -7,10 +7,15 @@ export const publicSession = (stored?: StoredSession): AuthSession => stored ? {
   status: 'authenticated', expiresAt: stored.expiresAt, identity: structuredClone(stored.identity),
 } : { status: 'signed-out' }
 
-async function sameLogin(current: StoredSession, owner: StoredSession) {
+export interface LoginOwner {
+  readonly version: string
+  readonly publicKey: CryptoKey
+}
+
+async function sameLogin(current: StoredSession, owner: LoginOwner) {
   if (current.version === owner.version) return true
   // Rotation keeps the proof key. A subsequent login always creates a different key.
-  const [latest, original] = await Promise.all([current, owner].map(({ key }) => crypto.subtle.exportKey('jwk', key.publicKey)))
+  const [latest, original] = await Promise.all([current.key.publicKey, owner.publicKey].map(key => crypto.subtle.exportKey('jwk', key)))
   return latest.x === original.x && latest.y === original.y
 }
 
@@ -81,8 +86,8 @@ export function createSessions(repository: SessionRepository, locks: LockManager
       await locks.request(lockName, { signal }, async () => {
         signal.throwIfAborted()
         await repository.write(session)
-        try { signal.throwIfAborted() } catch (error) { await clear(); throw error }
         onCommitted()
+        try { signal.throwIfAborted() } catch (error) { await clearAfterFailure(); throw error }
         publish(publicSession(session))
       })
     },
@@ -116,7 +121,7 @@ export function createSessions(repository: SessionRepository, locks: LockManager
         throw error
       }
     },
-    async logout(owner?: StoredSession) {
+    async logout(owner?: LoginOwner) {
       await locked(async () => {
         let current: StoredSession | undefined
         try { current = await usable(await repository.read()) }
