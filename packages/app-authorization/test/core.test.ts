@@ -153,3 +153,36 @@ it.each(['code', 'error'])('Given %s 回调 / When iss 缺失、重复或来自�
       .toThrowError(expect.objectContaining({ code: 'invalid_callback' }))
   }
 })
+
+it('Given dashboard 相邻页签 / When 校验登记配置 / Then 只接受该 client 的精确回调地址', () => {
+  const registered = 'https://dashboard.q1lx.com/oauth/callback/' + authConfig.clientId
+  expect(resolveAuthConfig({ ...authConfig, redirectUri: registered }, true).redirectUri).toBe(registered)
+  for (const redirectUri of [registered + '/', registered + '?', registered + '#', registered + '-other',
+    registered.replace('dashboard', 'DASHBOARD'), registered.replace('dashboard', 'other'),
+    'https://dashboard.q1lx.com/oauth-callback.html', 'http://localhost/oauth/callback/' + authConfig.clientId]) {
+    expect(() => resolveAuthConfig({ ...authConfig, redirectUri }, true))
+      .toThrowError(expect.objectContaining({ code: 'configuration_invalid' }))
+  }
+})
+
+it('Given Chromium 回调 / When 安装 ID 非法或与主机不符 / Then 拒绝配置', () => {
+  for (const installationId of ['short', 'z'.repeat(32), 'a'.repeat(32)]) {
+    expect(() => resolveAuthConfig({ ...authConfig, installationId }))
+      .toThrowError(expect.objectContaining({ code: 'configuration_invalid' }))
+  }
+})
+
+it.each([['access_denied', 'authorization_denied'], ['invalid_request', 'oauth_invalid_request']])(
+  'Given %s 错误回调 / When 携带唯一的可选字段 / Then 忽略详情并保留终态', (error, code) => {
+    const query = new URLSearchParams({ error, state: 'state', iss: authConfig.authOrigin })
+    const validate = (extra: string) => validateAuthorizationCallback(
+      authConfig.redirectUri + '?' + query + extra, authConfig.redirectUri, 'state', authConfig.authOrigin)
+    for (const suffix of ['', '&error_description=private', '&error_uri=private', '&error_uri=private&error_description=private']) {
+      expect(() => validate(suffix)).toThrowError(expect.objectContaining({ code }))
+      expect(() => validate(suffix)).not.toThrow(/private/)
+    }
+    for (const suffix of ['&error_description=a&error_description=b', '&error_uri=a&error_uri=b', '&error=duplicate', '&extra=x', '&code=x']) {
+      expect(() => validate(suffix)).toThrowError(expect.objectContaining({ code: 'invalid_callback' }))
+    }
+  },
+)

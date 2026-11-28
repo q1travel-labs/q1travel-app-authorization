@@ -61,7 +61,7 @@ const unsubscribe = auth.onSessionChange(renderSession)
 
 ## 相邻页签与严格店铺
 
-Ozon 和 AliExpress 在 SW 顶层改用 `createAdjacentTabAuthRuntime(config, { chrome, getSourceTab, authorizationContextPort? })`。其 `redirectUri` 为 `https://dashboard.q1lx.com/oauth-callback.html`。声明对应回调来源的 `externally_connectable.matches`、`alarms` 与 `storage` 权限，并向 runtime 提供所需的标签页和窗口 API。由应用的 `getSourceTab(source?)` 一次确定原始业务页签。有 `source.tabId` 时须返回该精确页签。SDK 只将待完成的 PKCE 交易和页签归属放入受信的 `chrome.storage.session`。
+Ozon 和 AliExpress 在 SW 顶层改用 `createAdjacentTabAuthRuntime(config, { chrome, getSourceTab, authorizationContextPort? })`。每个 client 独立登记 `https://dashboard.q1lx.com/oauth/callback/<client_id>` 并将完整地址传入 `redirectUri`。投递时，`sender.url` 必须逐字等于含查询参数的 `message.callbackUrl`。SDK 再核对精确登记地址，并拒绝任何 fragment。声明对应回调来源的 `externally_connectable.matches`、`alarms` 与 `storage` 权限，并向 runtime 提供所需的标签页和窗口 API。由应用的 `getSourceTab(source?)` 一次确定原始业务页签。有 `source.tabId` 时须返回该精确页签。SDK 只将待完成的 PKCE 交易和页签归属放入受信的 `chrome.storage.session`。
 
 E 线的桥接页按发起页签中的一次性 state、client 和安装 ID 选择目标。发送调用与消息格式如下，`callbackUrl` 为地址栏里的完整绝对地址，保留服务端返回的 state 和 iss。
 

@@ -14,7 +14,7 @@ export const identity = { object: 'identity', principal_type: 'user', user: 'usr
   organization: 'org_' + '1'.repeat(26), scopes: [], store_ids: null } as const
 export const grant = { access_token: 'test-access', refresh_token: 'test-refresh', token_type: 'DPoP', expires_in: 73 }
 
-export function browserPorts(registration = config) {
+export function browserPorts(registration = config, webRedirect = false) {
   const database = new IDBFactory()
   const queues = new Map<string, Promise<void>>()
   const request = vi.fn(async (name: string, callback: () => Promise<unknown>) => {
@@ -23,7 +23,7 @@ export function browserPorts(registration = config) {
     return pending
   })
   const locks = { request } as unknown as LockManager
-  const repository = new SessionRepository(sessionNamespace(resolveAuthConfig(registration, true)), database)
+  const repository = new SessionRepository(sessionNamespace(resolveAuthConfig(registration, webRedirect)), database)
   async function seed(overrides: Partial<StoredSession> = {}) {
     const session: StoredSession = {
       accessToken: 'prior-access', refreshToken: 'prior-refresh', version: crypto.randomUUID(),

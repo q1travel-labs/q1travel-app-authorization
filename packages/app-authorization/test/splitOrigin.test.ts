@@ -13,7 +13,7 @@ import { jsonResponse } from './helpers/fakes.js'
 const config = {
   authOrigin: 'https://connect.q1lx.com',
   apiOrigin: 'https://api.q1lx.com',
-  redirectUri: 'https://dashboard.q1lx.com/oauth-callback.html',
+  redirectUri: 'https://dashboard.q1lx.com/oauth/callback/q1travel-ozon-manager-store-v1',
   clientId: 'q1travel-ozon-manager-store-v1',
   scopes: ['ozon_store_bindings:read'],
   installationId,

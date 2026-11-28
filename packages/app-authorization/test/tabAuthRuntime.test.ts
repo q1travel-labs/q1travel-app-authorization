@@ -208,12 +208,8 @@ describe('persistent adjacent-tab authorization', () => {
   })
 
 
-  it('keeps old Chromium redirect validation strict while enabling explicit loopback Web callbacks', () => {
+  it('Given dashboard 登记地址 / When 用于 Chromium identity 流程 / Then 拒绝配置', () => {
     expect(() => resolveAuthConfig(config)).toThrowError(expect.objectContaining({ code: 'configuration_invalid' }))
-    const local = { ...config, redirectUri: 'http://localhost:5173/oauth-callback.html' }
-    expect(() => resolveAuthConfig(local, true)).toThrowError()
-    expect(resolveAuthConfig({ ...local, allowInsecureLoopback: true }, true).redirectUri).toBe(local.redirectUri)
-    expect(() => resolveAuthConfig({ ...local, redirectUri: 'http://evil.example.test/callback', allowInsecureLoopback: true }, true)).toThrowError()
   })
 
   it('expires a persisted transaction on worker restart without spending its code', async () => {

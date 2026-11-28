@@ -63,8 +63,8 @@ export const resolveAuthConfig = (config: AuthConfig, allowWebRedirect = false):
 
   const redirect = parseUrl(config.redirectUri)
   if (
-    (redirect.protocol !== 'https:' && !(allowWebRedirect && config.allowInsecureLoopback === true &&
-      redirect.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(redirect.hostname))) ||
+    redirect.protocol !== 'https:' ||
+    (allowWebRedirect && config.redirectUri !== 'https://dashboard.q1lx.com/oauth/callback/' + config.clientId) ||
     (!allowWebRedirect && redirect.hostname !== config.installationId + '.chromiumapp.org') ||
     (!allowWebRedirect && redirect.port !== '') ||
     redirect.username !== '' ||

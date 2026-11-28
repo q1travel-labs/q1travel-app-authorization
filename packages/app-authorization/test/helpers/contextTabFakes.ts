@@ -5,14 +5,14 @@ import { createAdjacentTabAuthRuntimeWithDependencies, TAB_AUTH_CALLBACK, type A
 import type { AuthTab, ExternalCallbackListener } from '../../src/extension/tabAuthPorts.js'
 import { createChromePort, MemorySessionStorage } from './fakes.js'
 
-const redirectUri = 'https://web.example.test/oauth-callback.html'
+const redirectUri = 'https://dashboard.q1lx.com/oauth/callback/client-v2'
 export const defaultConfig = { installationId, clientId: 'client-v2', redirectUri, scopes: ['orders:read'], authOrigin: 'https://connect.example.test', apiOrigin: 'https://api.example.test' }
 export const key = 'q1travel.oauth.tabTransaction'
 
 export const contextTabHarness = (storage = new MemorySessionStorage(), config: AuthConfig = defaultConfig) => {
   let currentTime = 1_000
   const base = createChromePort(storage)
-  const ports = browserPorts(config)
+  const ports = browserPorts(config, true)
   const external = new Set<ExternalCallbackListener>()
   const removed = new Set<(id: number) => void>()
   const alarms = new Set<(alarm: { name: string }) => void>()

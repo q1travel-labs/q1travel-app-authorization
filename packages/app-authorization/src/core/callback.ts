@@ -2,10 +2,10 @@ import { AppAuthorizationError, AuthErrorCode } from './types.js'
 
 const STATE_PATTERN = /^[\x20-\x7e]{1,512}$/u
 
-const exactKeys = (url: URL, expected: readonly string[]): boolean => {
-  const entries = [...url.searchParams.keys()]
-  return entries.length === expected.length &&
-    expected.every((key) => entries.filter((candidate) => candidate === key).length === 1)
+const exactKeys = (url: URL, required: readonly string[], optional: readonly string[] = []): boolean => {
+  const keys = [...url.searchParams.keys()]
+  return new Set(keys).size === keys.length && required.every((key) => url.searchParams.has(key)) &&
+    keys.every((key) => required.includes(key) || optional.includes(key))
 }
 
 export const validateAuthorizationCallback = (
@@ -15,20 +15,14 @@ export const validateAuthorizationCallback = (
   issuer: string,
 ): string => {
   let callback: URL
-  let redirect: URL
   try {
     callback = new URL(callbackUrl)
-    redirect = new URL(redirectUri)
   } catch {
     throw new AppAuthorizationError(AuthErrorCode.invalidCallback)
   }
   if (
     callbackUrl.split('?')[0] !== redirectUri || callbackUrl.includes('#') ||
-    callback.origin !== redirect.origin ||
-    callback.pathname !== redirect.pathname ||
-    callback.username !== '' ||
-    callback.password !== '' ||
-    callback.hash !== ''
+    callback.origin + callback.pathname !== redirectUri
   ) {
     throw new AppAuthorizationError(AuthErrorCode.invalidCallback)
   }
@@ -37,7 +31,7 @@ export const validateAuthorizationCallback = (
     throw new AppAuthorizationError(AuthErrorCode.stateMismatch)
   }
   if (callback.searchParams.get('iss') !== issuer) throw new AppAuthorizationError(AuthErrorCode.invalidCallback)
-  if (exactKeys(callback, ['error', 'state', 'iss'])) {
+  if (exactKeys(callback, ['error', 'state', 'iss'], ['error_description', 'error_uri'])) {
     throw new AppAuthorizationError(
       callback.searchParams.get('error') === 'access_denied'
         ? AuthErrorCode.authorizationDenied
