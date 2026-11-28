@@ -254,3 +254,97 @@ describe('persistent adjacent-tab authorization', () => {
   })
 
 })
+
+it('Given 正确 state / When 回调地址、iss 或投递页签不匹配 / Then 拒绝且仍可完成原交易', async () => {
+  const h = harness()
+  const login = h.create().login()
+  await h.started()
+  const transaction = h.storage.values[key] as { state: string }
+  const query = '?code=fixture&state=' + transaction.state
+  const success = query + '&iss=https%3A%2F%2Fconnect.q1lx.com'
+  const exact = redirectUri + success
+  expect(await h.dispatch(exact, { url: redirectUri })).toBeUndefined()
+  for (const invalid of [redirectUri + query, redirectUri + query + '&iss=https://other.test',
+    redirectUri + '/' + success, redirectUri.replace('client-v2', 'other-client') + success,
+    redirectUri.replace('dashboard', 'DASHBOARD') + success, redirectUri.replace('oauth', 'OAuth') + success,
+    redirectUri.replace('client-v2', 'other/../client-v2') + success, exact + '#', exact + '#fragment']) {
+    expect(await h.dispatch(invalid)).toMatchObject({ ok: false, error: { code: 'invalid_callback' } })
+  }
+  const tab = h.tabs.get(11)!
+  h.tabs.set(11, { ...tab, openerTabId: 99 })
+  expect(await h.dispatch(exact)).toMatchObject({ ok: false, error: { code: 'interaction_failed' } })
+  expect(h.storage.values[key]).toEqual(transaction)
+  expect(h.chrome.tabs.remove).not.toHaveBeenCalled()
+  expect(h.fetch).not.toHaveBeenCalled()
+  h.tabs.set(11, tab)
+  expect(await h.dispatch(exact)).toEqual({ ok: true })
+  expect(await login).toMatchObject({ status: 'authenticated' })
+})
+
+it('Given 合法拒绝回调附有说明 / When dashboard 投递 / Then 关闭授权页签且只返回公开错误', async () => {
+  const h = harness()
+  const login = h.create().login().catch((error: unknown) => error)
+  await h.started()
+  const { state } = h.storage.values[key] as { state: string }
+  const query = new URLSearchParams({ error: 'access_denied', state, iss: 'https://connect.q1lx.com',
+    error_description: 'private-detail', error_uri: 'https://example.test/private-detail' })
+  const reply = await h.dispatch(redirectUri + '?' + query)
+  expect(reply).toMatchObject({ ok: false, error: { code: 'authorization_denied' } })
+  expect(await login).toMatchObject({ code: 'authorization_denied' })
+  expect(JSON.stringify(reply)).not.toContain('private-detail')
+  expect(h.chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith(11)
+  expect(h.fetch).not.toHaveBeenCalled()
+})
+
+it.each(['before-write', 'after-write', 'revocation-fails', 'rotated'] as const)(
+  'Given 回调等待提交 %s / When 期限到达 / Then 回执与登录报告同一终态并撤销当前令牌', async (phase) => {
+    const h = harness()
+    const runtime = h.create()
+    const login = runtime.login().catch((error: unknown) => error)
+    await h.started()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const publish = vi.fn()
+    runtime.onSessionChange(publish)
+    let release!: () => void
+    const acknowledgement = new Promise<void>((resolve) => { release = resolve })
+    const acquire = h.request.getMockImplementation()!
+    let waiting = false
+    h.request.mockImplementationOnce(async (name, work) => {
+      if (phase === 'before-write') {
+        waiting = true
+        await acknowledgement
+        return acquire(name, work)
+      }
+      const result = await acquire(name, work)
+      waiting = true
+      await acknowledgement
+      return result
+    })
+    const reply = h.dispatch()
+    try {
+      await vi.waitFor(() => expect(waiting).toBe(true))
+      if (phase !== 'before-write') {
+        expect(await h.repository.read()).toHaveProperty('refreshToken', grant.refresh_token)
+        expect(publish).toHaveBeenCalledWith(expect.objectContaining({ status: 'authenticated' }))
+      }
+      if (phase === 'rotated') {
+        h.fetch.mockResolvedValueOnce(jsonResponse({ ...grant, refresh_token: 'rotated-refresh' }))
+        await runtime.refresh()
+      }
+      if (phase === 'revocation-fails') h.fetch.mockRejectedValueOnce(new Error('offline'))
+      await vi.advanceTimersByTimeAsync(1_000)
+      if (phase === 'before-write') release()
+      const code = phase === 'revocation-fails' ? 'revocation_unconfirmed' : 'interaction_cancelled'
+      expect(await reply).toMatchObject({ ok: false, error: { code } })
+      expect(await login).toMatchObject({ code })
+      if (phase === 'before-write') expect(publish).not.toHaveBeenCalled()
+      else expect(publish).toHaveBeenLastCalledWith({ status: 'signed-out' })
+      const revokes = h.fetch.mock.calls.filter(([url]) => String(url).endsWith('/revoke'))
+      expect(revokes).toHaveLength(1)
+      expect(new URLSearchParams(String(revokes[0][1]?.body)).get('token'))
+        .toBe(phase === 'rotated' ? 'rotated-refresh' : grant.refresh_token)
+      expect(h.storage.values[key]).toBeUndefined()
+      expect(await h.restart().restore()).toEqual({ status: 'signed-out' })
+    } finally { release() }
+  },
+)

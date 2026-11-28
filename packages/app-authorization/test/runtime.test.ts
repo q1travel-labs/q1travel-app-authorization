@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppAuthorizationError, AuthErrorCode } from '../src/core/types.js'
 import { createAuthFacadeWithDependencies } from '../src/extension/facade.js'
+import { createAdjacentTabAuthRuntime, createAuthRuntime } from '../src/extension/background.js'
+import { contextTabHarness } from './helpers/contextTabFakes.js'
 import { installRuntime } from '../src/extension/listener.js'
 import { createAuthRuntimeWithDependencies, type AuthRuntimeDependencies } from '../src/extension/runtime.js'
 import { SessionRepository, type SessionRecord, type StoredSession } from '../src/extension/storage.js'
@@ -132,12 +134,16 @@ describe('后台会话', () => {
     expect(await crypto.subtle.exportKey('jwk', next.key.publicKey)).toEqual(await crypto.subtle.exportKey('jwk', previous.key.publicKey))
   })
 
-  it.each(['database', 'key', 'claim'])('Given 丢失 %s 或刷新中断 / When 重启 / Then 清理会话且不发送旧 RT', async (loss) => {
+  it.each(['database', 'key', 'extractable', 'claim'])('Given 丢失 %s 或刷新中断 / When 重启 / Then 清理会话且不发送旧 RT', async (loss) => {
     const h = harness()
     await h.create().login()
     const session = await h.repository.read() as StoredSession
     if (loss === 'claim') await h.repository.write({ rotating: true, version: session.version })
     if (loss === 'key') await h.repository.write({ ...session, key: undefined } as unknown as StoredSession)
+    if (loss === 'extractable') {
+      const key = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])
+      await h.repository.write({ ...session, key })
+    }
     if (loss === 'database') await new Promise<void>((resolve, reject) => {
       const request = h.database.deleteDatabase('q1travel.oauth')
       request.onsuccess = () => resolve()
@@ -149,7 +155,7 @@ describe('后台会话', () => {
     expect(h.fetch).not.toHaveBeenCalled()
   })
 
-  it.each(['response', 'commit'])('Given 服务器完成轮换 / When %s 失败 / Then 重新授权且重启不重放', async (failure) => {
+  it.each(['response', 'commit', 'commit-and-clear'])('Given 服务器完成轮换 / When %s 失败 / Then 重新授权且重启不重放', async (failure) => {
     const h = harness()
     const worker = h.create()
     await worker.login()
@@ -161,14 +167,21 @@ describe('后台会话', () => {
       if (failure === 'response') throw new Error('lost response')
       return response
     })
-    if (failure === 'commit') {
+    if (failure !== 'response') {
       const write = SessionRepository.prototype.write
       vi.spyOn(SessionRepository.prototype, 'write').mockImplementation(function (this: SessionRepository, row: SessionRecord) {
         if (!('rotating' in row)) throw new AppAuthorizationError(AuthErrorCode.storageUnavailable)
         return write.call(this, row)
       })
     }
-    await expect(worker.refresh()).rejects.toMatchObject({ code: 'reauthorization_required' })
+    if (failure === 'commit-and-clear') {
+      vi.spyOn(SessionRepository.prototype, 'clear').mockRejectedValueOnce(new AppAuthorizationError(AuthErrorCode.storageUnavailable))
+    }
+    const publish = vi.fn()
+    worker.onSessionChange(publish)
+    await expect(worker.refresh()).rejects.toMatchObject({ code: 'reauthorization_required', retryable: false })
+    expect(publish).toHaveBeenCalledExactlyOnceWith(signedOut)
+    if (failure === 'commit-and-clear') expect(await h.repository.read()).toEqual({ rotating: true, version: expect.any(String) })
     h.fetch.mockClear()
     expect(await h.create().refresh()).toEqual(signedOut)
     expect(h.fetch).not.toHaveBeenCalled()
@@ -210,6 +223,18 @@ describe('后台会话', () => {
     expect(h.fetch).toHaveBeenCalledOnce()
     expect(fields(h.fetch.mock.calls[0][1])).toEqual({ client_id: config.clientId, token_type_hint: 'refresh_token', token: 'refresh-1' })
     expect(await h.create().restore()).toEqual(signedOut)
+  })
+
+  it('Given 撤销与删除同时失败 / When 退出 / Then 广播退出态并保留撤销未确认', async () => {
+    const h = harness()
+    const worker = h.create()
+    await worker.login()
+    const publish = vi.fn()
+    worker.onSessionChange(publish)
+    h.fetch.mockRejectedValueOnce(new Error('offline'))
+    vi.spyOn(SessionRepository.prototype, 'clear').mockRejectedValueOnce(new AppAuthorizationError(AuthErrorCode.storageUnavailable))
+    await expect(worker.logout()).rejects.toMatchObject({ code: 'revocation_unconfirmed' })
+    expect(publish).toHaveBeenCalledExactlyOnceWith(signedOut)
   })
 
   it('Given 撤销请求断网 / When 退出 / Then 清本地并报告远端未确认', async () => {
@@ -339,4 +364,42 @@ describe('后台会话', () => {
     await login
     expect(h.fetch).not.toHaveBeenCalled()
   })
+})
+
+it('Given 普通扩展页 / When 初始化任一后台入口 / Then 返回 runtime_unavailable', () => {
+  const h = contextTabHarness()
+  const options = { chrome: h.chrome, getSourceTab: async () => h.tabs.get(7)! }
+  vi.stubGlobal('ServiceWorkerGlobalScope', class extends EventTarget {})
+  try {
+    for (const ctor of [() => createAuthRuntime(config), () => createAdjacentTabAuthRuntime(config, options)]) {
+      expect(ctor).toThrowError(expect.objectContaining({ code: 'runtime_unavailable' }))
+    }
+  } finally { vi.unstubAllGlobals() }
+})
+
+it('Given 有效登记 / When Chrome 安装 ID 不同 / Then 两种后台均拒绝启动', () => {
+  const h = harness()
+  expect(() => h.create({ chrome: { ...h.chrome, runtime: { ...h.chrome.runtime, id: 'a'.repeat(32) } } }))
+    .toThrowError(expect.objectContaining({ code: 'configuration_invalid' }))
+  const tab = contextTabHarness()
+  expect(() => tab.create({ chrome: { ...tab.chrome, runtime: { ...tab.chrome.runtime, id: 'a'.repeat(32) } } }))
+    .toThrowError(expect.objectContaining({ code: 'configuration_invalid' }))
+})
+
+it('Given 非空授权范围 / When 换码与刷新省略 scope / Then 沿用当次范围且显式空串收窄为空集', async () => {
+  const registration = { ...config, scopes: ['orders:read', 'products:read'] }
+  const ports = browserPorts(registration)
+  const fetch = vi.fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(jsonResponse(grant))
+    .mockResolvedValueOnce(jsonResponse({ ...identity, scopes: registration.scopes }))
+    .mockResolvedValueOnce(jsonResponse({ ...grant, refresh_token: 'rt1', scope: 'orders:read' }))
+    .mockResolvedValueOnce(jsonResponse({ ...grant, refresh_token: 'rt2' }))
+    .mockResolvedValueOnce(jsonResponse({ ...grant, refresh_token: 'rt3', scope: '' }))
+  const runtime = createAuthRuntimeWithDependencies(registration, { ...ports, chrome: createChromePort().chrome,
+    fetch, launcher: { launch: async (url) => callbackFor(url) } })
+  expect(await runtime.login()).toMatchObject({ identity: { scopes: registration.scopes } })
+  for (const scopes of [['orders:read'], ['orders:read'], []]) {
+    expect(await runtime.refresh()).toMatchObject({ identity: { scopes } })
+    expect(await ports.repository.read()).toMatchObject({ scopes })
+  }
 })

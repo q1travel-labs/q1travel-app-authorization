@@ -95,3 +95,68 @@ describe('DPoP', () => {
     }
   })
 })
+
+it.each([
+  ['Bearer realm="api", DPoP error=use_dpop_nonce', true],
+  ['Basic realm="a,b", dPoP realm="rs", ERROR = "use_dpop_nonce", Basic realm="end"', true],
+  ['DPoP realm="rs", Bearer error="use_dpop_nonce"', false],
+  ['Bearer realm="a, DPoP error=use_dpop_nonce, b"', false],
+  ['DPoP error="USE_DPOP_NONCE"', false],
+] as const)('Given 合并 challenge %s / When RS 返回 401 / Then 重签=%s', async (header, retry) => {
+  const reject = new Response(null, { status: 401, headers: { 'WWW-Authenticate': header, 'DPoP-Nonce': 'challenge' } })
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(reject).mockResolvedValueOnce(new Response(null))
+  const send = createSignedFetch(fetch, Date.now)
+  const response = await send('rs', await createProofKey(), new Request(config.apiOrigin + '/v1/identity'))
+  expect(response.status).toBe(retry ? 200 : 401)
+  expect(fetch).toHaveBeenCalledTimes(retry ? 2 : 1)
+})
+
+it('Given 并发 AS 响应更新缓存 / When 首个挑战的正文稍后返回 / Then 重签使用该挑战的 nonce', async () => {
+  const stream = new TransformStream<Uint8Array, Uint8Array>()
+  const writer = stream.writable.getWriter()
+  const response = new Response(stream.readable, { status: 400, headers: { 'DPoP-Nonce': 'first' } })
+  const reading = vi.spyOn(response, 'clone')
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(response)
+    .mockResolvedValueOnce(new Response(null, { headers: { 'DPoP-Nonce': 'concurrent' } }))
+    .mockResolvedValue(new Response(null))
+  const send = createSignedFetch(fetch, Date.now)
+  const key = await createProofKey()
+  const request = new Request(config.authOrigin + '/oauth/token')
+  const first = send('as', key, request)
+  await vi.waitFor(() => expect(reading).toHaveBeenCalled())
+  await send('as', key, request)
+  await writer.write(new TextEncoder().encode('{"error":"use_dpop_nonce"}'))
+  await writer.close()
+  expect((await first).status).toBe(200)
+  await send('as', key, request)
+  const claims = await Promise.all(fetch.mock.calls.map(([, init]) => verifiedClaims(init)))
+  expect(claims.map(({ nonce }) => nonce)).toEqual([undefined, 'first', 'first', 'concurrent'])
+})
+
+it.each([1, 2])('Given 刷新收到 %i 次挑战 / When runtime.refresh 重签 / Then 轮换或清理且重启不重放', async (count) => {
+  const ports = browserPorts()
+  const old = await ports.seed()
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(challenge('as', 'fresh'))
+    .mockResolvedValueOnce(count === 1 ? jsonResponse(grant) : challenge('as', 'again'))
+  const create = () => createAuthRuntimeWithDependencies(config, { ...ports, chrome: createChromePort().chrome, fetch: inspectFetch(fetch) })
+  const runtime = create()
+  const publish = vi.fn()
+  runtime.onSessionChange(publish)
+  if (count === 1) {
+    expect(await runtime.refresh()).toMatchObject({ status: 'authenticated' })
+    expect(await ports.repository.read()).toMatchObject({ refreshToken: grant.refresh_token })
+    expect(await create().restore()).toMatchObject({ status: 'authenticated' })
+  } else {
+    await expect(runtime.refresh()).rejects.toMatchObject(errors.use_dpop_nonce)
+    expect(publish).toHaveBeenCalledExactlyOnceWith({ status: 'signed-out' })
+    expect(await ports.repository.read()).toBeUndefined()
+    expect(await create().refresh()).toEqual({ status: 'signed-out' })
+  }
+  expect(fetch).toHaveBeenCalledTimes(2)
+  const claims = await Promise.all(fetch.mock.calls.map(([, init]) => verifiedClaims(init)))
+  expect(claims.map(({ nonce }) => nonce)).toEqual([undefined, 'fresh'])
+  expect(claims[1].jti).not.toBe(claims[0].jti)
+  for (const [, init] of fetch.mock.calls) {
+    expect(new URLSearchParams(String(init?.body)).get('refresh_token')).toBe(old.refreshToken)
+  }
+})
