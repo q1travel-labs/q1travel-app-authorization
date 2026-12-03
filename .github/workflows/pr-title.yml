@@ -1,0 +1,12 @@
+name: PR Title Lint
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  pull-requests: read
+
+jobs:
+  pr-title:
+    uses: q1travel-labs/.github/.github/workflows/pr-title-lint.yml@main
