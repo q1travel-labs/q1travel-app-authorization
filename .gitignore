@@ -1,4 +1,45 @@
+# Dependencies
 node_modules/
-dist/
-coverage/
+.pnpm-store/
 
+# Build & TypeScript
+dist/
+build/
+*.tsbuildinfo
+
+# Test & coverage
+coverage/
+.nyc_output/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Logs & temp
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+.tmp/
+tmp/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+*.swo
+
+# Local AI agent & worktree state
+/.local/
+/.worktrees/
+/.ci-worktrees/
+/.claude/worktrees/
+/.claude/settings.local.json
