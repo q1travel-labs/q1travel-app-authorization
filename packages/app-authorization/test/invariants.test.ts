@@ -27,6 +27,8 @@ describe('implicit invariants conformance', () => {
     const store = new Map<string, unknown>()
     let online = false
     let openedAuthUrl = ''
+    let notifyOpened!: () => void
+    const opened = new Promise<void>((r) => { notifyOpened = r })
     const chrome = {
       runtime: {
         id: installationId,
@@ -47,7 +49,7 @@ describe('implicit invariants conformance', () => {
         create: async () => ({ id: 2, windowId: 1, index: 1, active: true, openerTabId: 1 }),
         get: async () => ({ id: 1, windowId: 1, index: 0, active: true }),
         query: async () => [{ id: 2, windowId: 1, index: 1, active: true, openerTabId: 1 }],
-        update: async (_id: number, opts?: { url?: string }) => { if (opts?.url) openedAuthUrl = opts.url },
+        update: async (_id: number, opts?: { url?: string }) => { if (opts?.url) { openedAuthUrl = opts.url; notifyOpened() } },
         remove: async () => undefined,
         onRemoved: { addListener() {} },
       },
@@ -69,7 +71,7 @@ describe('implicit invariants conformance', () => {
     await expect(rt.ready()).rejects.toMatchObject({ code: AuthErrorCode.networkUnavailable })
     online = true
     const loginResult = rt.login().then(() => 'ok', (e) => e)
-    await new Promise((r) => setTimeout(r, 30))
+    await opened
     expect(openedAuthUrl).toContain('/oauth/authorize')
     await rt.logout()
     expect(await loginResult).toMatchObject({ code: AuthErrorCode.interactionCancelled })
@@ -139,6 +141,8 @@ describe('implicit invariants conformance', () => {
     const ports = browserPorts()
     await ports.seed({ expiresAt: new Date(1000).toISOString() })
     let clock = 999
+    let rotateEntered!: () => void
+    const inRotate = new Promise<void>((r) => { rotateEntered = r })
     let releaseRotate!: () => void
     let tail = Promise.resolve()
     const locks = {
@@ -156,14 +160,15 @@ describe('implicit invariants conformance', () => {
       verifyOnStartup: false,
       now: () => clock,
       fetch: async () => {
+        rotateEntered()
         await new Promise<void>((r) => { releaseRotate = r })
         throw new TypeError('network down')
       },
     })
     const p1 = rt.restore()
-    await new Promise((r) => setTimeout(r, 20))
+    await inRotate
     const p2 = rt.restore()
-    await new Promise((r) => setTimeout(r, 20))
+    await new Promise((r) => setTimeout(r, 15))
     releaseRotate()
     const [r1, r2] = await Promise.allSettled([p1, p2])
     expect(r1.status).toBe('rejected')
@@ -174,6 +179,10 @@ describe('implicit invariants conformance', () => {
 
   it('CE-8: logout() waits for in-flight login grant revocation and surfaces revocation_unconfirmed', async () => {
     const ports = browserPorts()
+    let notifyIdentity!: () => void
+    const inIdentity = new Promise<void>((r) => { notifyIdentity = r })
+    let notifyRevoke!: () => void
+    const inRevoke = new Promise<void>((r) => { notifyRevoke = r })
     let releaseRevoke!: () => void
     const rt = createAuthRuntimeWithDependencies(config, {
       ...ports,
@@ -183,19 +192,19 @@ describe('implicit invariants conformance', () => {
       fetch: async (input) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
         if (url.endsWith('/oauth/token')) return jsonResponse(grant)
-        if (url.endsWith('/v1/identity')) return await new Promise<Response>(() => {})
+        if (url.endsWith('/v1/identity')) { notifyIdentity(); return await new Promise<Response>(() => {}) }
         if (url.endsWith('/oauth/revoke')) {
+          notifyRevoke()
           await new Promise<void>((r) => { releaseRevoke = r })
           throw new TypeError('revoke network failed')
         }
         return new Response(null, { status: 500 })
       },
     })
-    const loginP = rt.login()
-    const loginResult = loginP.then(() => 'ok', (e) => e)
-    await new Promise((r) => setTimeout(r, 30))
+    const loginResult = rt.login().then(() => 'ok', (e) => e)
+    await inIdentity
     const logoutP = rt.logout()
-    await new Promise((r) => setTimeout(r, 20))
+    await inRevoke
     releaseRevoke()
     await expect(logoutP).rejects.toMatchObject({ code: AuthErrorCode.revocationUnconfirmed })
     expect(await loginResult).toMatchObject({ code: AuthErrorCode.revocationUnconfirmed })
