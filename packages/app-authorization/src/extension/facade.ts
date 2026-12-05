@@ -7,6 +7,8 @@ import type { ChromePort, RuntimeMessageListener } from './ports.js'
 import {
   AUTH_PROTOCOL,
   SESSION_CHANGED,
+  exactKeys,
+  isRecord,
   parseSession,
   type AuthAction,
 } from './protocol.js'
@@ -27,17 +29,12 @@ interface AuthFacadeDependencies {
   readonly createRequestId?: () => string
 }
 
+const ERROR_CODES: ReadonlySet<string> = new Set(Object.values(AuthErrorCode))
+
 const getChrome = (): ChromePort => {
   const value = (globalThis as typeof globalThis & { chrome?: ChromePort }).chrome
   if (!value) throw new AppAuthorizationError(AuthErrorCode.runtimeUnavailable)
   return value
-}
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-const exactKeys = (value: Record<string, unknown>, expected: readonly string[]) => {
-  const keys = Object.keys(value)
-  return keys.length === expected.length && expected.every((key) => Object.hasOwn(value, key))
 }
 
 export const createAuthFacade = (): AuthFacade =>
@@ -70,9 +67,8 @@ export const createAuthFacadeWithDependencies = (
       exactKeys(response.error, ['code', 'message', 'retryable']) &&
       typeof response.error.code === 'string'
     ) {
-      const codes = new Set(Object.values(AuthErrorCode))
-      if (codes.has(response.error.code as never)) {
-        throw new AppAuthorizationError(response.error.code as never)
+      if (ERROR_CODES.has(response.error.code)) {
+        throw new AppAuthorizationError(response.error.code as AuthErrorCode)
       }
     }
     throw new AppAuthorizationError(AuthErrorCode.responseInvalid)

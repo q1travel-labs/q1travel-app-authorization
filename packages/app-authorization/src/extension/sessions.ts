@@ -20,12 +20,16 @@ async function sameLogin(current: StoredSession, owner: LoginOwner) {
 }
 
 export function createSessions(repository: SessionRepository, locks: LockManager,
-  oauth: ReturnType<typeof oauthClient>, now: () => number, publish: (session: AuthSession) => void) {
+  oauth: ReturnType<typeof oauthClient>, now: () => number, publish: (session: AuthSession) => void,
+  onTokenInvalidated?: () => void) {
   const lockName = 'q1travel.oauth:' + repository.name
   const locked = async <T>(fn: () => Promise<T>): Promise<T> => await locks.request(lockName, fn)
   const renewals = new Map<string, Promise<StoredSession | undefined>>()
+  let failureSeq = 0
+  let lastRotationFailure: { version: string; error: unknown; seq: number } | undefined
 
   async function clear() {
+    onTokenInvalidated?.()
     try { await repository.clear() }
     finally { publish(publicSession()) }
   }
@@ -45,25 +49,47 @@ export function createSessions(repository: SessionRepository, locks: LockManager
   }
 
   async function rotate(previous: StoredSession) {
-    // Commit the claim without a usable refresh token before the first network write.
-    await repository.write({ rotating: true, version: previous.version })
-    try {
-      const grant = await oauth.rotate(previous, previous.key)
-      const next = { ...previous, ...grant, version: crypto.randomUUID(),
-        identity: { ...previous.identity, scopes: previous.identity.scopes.filter((scope) => grant.scopes.includes(scope)) } }
-      await repository.write(next)
-      publish(publicSession(next))
-      return next
-    } catch (error) {
-      // Even if deleting the claim fails, a restarted worker cannot replay the spent token.
-      await clearAfterFailure()
-      if (error instanceof AppAuthorizationError &&
-        [AuthErrorCode.nonceChallenge, AuthErrorCode.oauthInvalidGrant].some((code) => code === error.code)) throw error
-      throw new AppAuthorizationError(AuthErrorCode.reauthorizationRequired)
-    }
+    const run = (async () => {
+      onTokenInvalidated?.()
+      // Commit the claim without a usable refresh token before the first network write.
+      await repository.write({ rotating: true, version: previous.version })
+      try {
+        const grant = await oauth.rotate(previous, previous.key)
+        const next = { ...previous, ...grant, version: crypto.randomUUID(),
+          identity: { ...previous.identity, scopes: previous.identity.scopes.filter((scope) => grant.scopes.includes(scope)) } }
+        await repository.write(next)
+        lastRotationFailure = undefined
+        publish(publicSession(next))
+        return next
+      } catch (error) {
+        // Even if deleting the claim fails, a restarted worker cannot replay the spent token.
+        await clearAfterFailure()
+        const terminal = error instanceof AppAuthorizationError &&
+          [AuthErrorCode.nonceChallenge, AuthErrorCode.oauthInvalidGrant].some((code) => code === error.code)
+          ? error
+          : new AppAuthorizationError(AuthErrorCode.reauthorizationRequired)
+        lastRotationFailure = { version: previous.version, error: terminal, seq: ++failureSeq }
+        throw terminal
+      }
+    })()
+    const owned = !renewals.has(previous.version)
+    if (owned) renewals.set(previous.version, run)
+    try { return await run } finally { if (owned) renewals.delete(previous.version) }
   }
 
   async function current(force = false) {
+    const startSeq = failureSeq
+    if (!force && renewals.size === 0) {
+      return locked(async () => {
+        const latest = await usable(await repository.read())
+        if (!latest) {
+          if (lastRotationFailure && lastRotationFailure.seq > startSeq) throw lastRotationFailure.error
+          return undefined
+        }
+        if (Date.parse(latest.expiresAt) <= now()) return rotate(latest)
+        return latest
+      })
+    }
     const observed = await repository.read()
     if (!observed) return undefined
     const existing = renewals.get(observed.version)
@@ -71,7 +97,12 @@ export function createSessions(repository: SessionRepository, locks: LockManager
     const renew = force || 'rotating' in observed || Date.parse(observed.expiresAt) <= now()
     const operation = locked(async () => {
       const latest = await usable(await repository.read())
-      if (!latest) return undefined
+      if (!latest) {
+        if (lastRotationFailure?.version === observed.version && lastRotationFailure.seq > startSeq) {
+          throw lastRotationFailure.error
+        }
+        return undefined
+      }
       if (Date.parse(latest.expiresAt) <= now() || (force && latest.version === observed.version)) return rotate(latest)
       return latest
     })
@@ -86,6 +117,7 @@ export function createSessions(repository: SessionRepository, locks: LockManager
       await locks.request(lockName, { signal }, async () => {
         signal.throwIfAborted()
         await repository.write(session)
+        lastRotationFailure = undefined
         onCommitted()
         try { signal.throwIfAborted() } catch (error) { await clearAfterFailure(); throw error }
         publish(publicSession(session))
@@ -134,6 +166,7 @@ export function createSessions(repository: SessionRepository, locks: LockManager
           }
           await clear()
         }
+        lastRotationFailure = undefined
       })
       return publicSession()
     },

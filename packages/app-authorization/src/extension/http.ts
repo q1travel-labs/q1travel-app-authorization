@@ -13,9 +13,9 @@ export function resourceRequest(input: RequestInfo | URL, init: RequestInit, api
       : input instanceof URL ? input.href : input
     if (typeof address !== 'string' || address.trim() !== address) throw invalid()
     const hierarchy = address.split(/[?#]/u, 1)[0]
-    if (/[\x00-\x1f\\]/u.test(hierarchy) || hierarchy.split('/').some((segment) => {
+    if (/[\x00-\x1f\x7f\\]/u.test(hierarchy) || hierarchy.split('/').some((segment) => {
       const decoded = decodeURIComponent(segment)
-      return /[\\/]/u.test(decoded) || /%[0-9a-f]{2}/iu.test(decoded) || decoded === '.' || decoded === '..'
+      return /[\x00-\x1f\x7f\\/]/u.test(decoded) || /%[0-9a-f]{2}/iu.test(decoded) || decoded === '.' || decoded === '..'
     })) throw invalid()
     const url = new URL(address)
     if (url.origin !== apiOrigin || !url.pathname.startsWith('/v1/') || url.username || url.password) throw invalid()
@@ -58,7 +58,8 @@ export function oauthClient(config: ResolvedAuthConfig, signed: SignedFetch, now
       (data.scope !== undefined && typeof data.scope !== 'string')) throw invalid()
     const expires = new Date(issuedAt + data.expires_in * 1000)
     const scopes: string[] = data.scope === undefined ? [...allowed] : data.scope === '' ? [] : data.scope.split(' ')
-    if (!Number.isFinite(expires.getTime()) || scopes.some((scope) => !allowed.includes(scope))) throw invalid()
+    if (!Number.isFinite(expires.getTime()) || new Set(scopes).size !== scopes.length ||
+      scopes.some((scope) => !allowed.includes(scope))) throw invalid()
     return { accessToken: data.access_token, refreshToken: data.refresh_token, expiresAt: expires.toISOString(), scopes }
   }
 
