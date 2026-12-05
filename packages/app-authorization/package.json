@@ -53,7 +53,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit -p ../../tsconfig.json",
+    "typecheck": "tsc --noEmit -p ../../tsconfig.json && tsc -p tsconfig.core.json",
     "check:pack": "node scripts/check-package.mjs"
   },
   "devDependencies": {
