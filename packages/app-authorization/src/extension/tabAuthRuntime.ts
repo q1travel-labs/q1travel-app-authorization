@@ -2,12 +2,11 @@ import { isAuthorizationContextToken, prepareAuthorizationContext, type Authoriz
 import type { AuthorizationSourceMetadata } from './ports.js'
 import { validateAuthorizationCallback } from '../core/callback.js'
 import { resolveAuthConfig, type AuthConfig } from '../core/config.js'
-import { browserCryptoPort } from './webCrypto.js'
 import { createAuthorizationRequest, type CryptoPort } from '../core/pkce.js'
 import { AppAuthorizationError, AuthErrorCode, type AuthSession } from '../core/types.js'
 import { installRuntime } from './listener.js'
-import { serializeError } from './protocol.js'
-import { createAuthRuntimeWithDependencies, requireServiceWorker, type AuthRuntime, type ResumeCallback } from './runtime.js'
+import { isRecord, serializeError } from './protocol.js'
+import { browserCryptoPort, createAuthRuntimeWithDependencies, requireServiceWorker, type AuthRuntime, type ResumeCallback } from './runtime.js'
 import type { FetchPort } from './http.js'
 import type { StoredTransaction } from './storage.js'
 import type { AuthTab, ExternalCallbackSender, TabAuthChromePort } from './tabAuthPorts.js'
@@ -19,8 +18,6 @@ const opaque = /^[A-Za-z0-9_-]{43}$/u
 const id = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0
 const fail = () => new AppAuthorizationError(AuthErrorCode.interactionFailed)
 const cancel = () => new AppAuthorizationError(AuthErrorCode.interactionCancelled)
-const record = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
 
 interface TabTransaction extends StoredTransaction {
   readonly config: string
@@ -62,6 +59,7 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
   options: AdjacentTabAuthRuntimeDependencies,
 ): AuthRuntime => {
   const config = resolveAuthConfig(input, true)
+  const callbackOrigin = new URL(config.redirectUri).origin
   const fingerprint = JSON.stringify(config)
   const timeoutMs = options.timeoutMs ?? 10 * 60 * 1_000
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 10 * 60 * 1_000) {
@@ -85,7 +83,7 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
     if (value === undefined) return null
     const keys = ['state', 'codeVerifier', 'config', 'sourceTabId', 'sourceWindowId', 'authTabId', 'expiresAt', 'phase',
       ...(contextual ? ['authorizationContextToken'] : [])]
-    if (!record(value) || Reflect.ownKeys(value).length !== keys.length ||
+    if (!isRecord(value) || Reflect.ownKeys(value).length !== keys.length ||
       !keys.every((key) => Object.hasOwn(value, key)) ||
       (contextual && !isAuthorizationContextToken(value.authorizationContextToken))) throw fail()
     if (
@@ -97,12 +95,17 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
       !['opening', 'authorizing', 'exchanging'].includes(String(value.phase))) throw fail()
     return value as unknown as TabTransaction
   }
+  const clearPendingState = async () => {
+    await chrome.alarms.clear(ALARM)
+    await storage.remove(KEY)
+  }
+  const findAuthTab = async (tabId: number | null) =>
+    tabId === null ? undefined : (await chrome.tabs.query({})).find((tab) => tab.id === tabId)
   const load = async (): Promise<TabTransaction | null> => {
     const value = (await storage.get(KEY))[KEY]
     try { return parse(value, Boolean(options.authorizationContextPort)) }
     catch {
-      await storage.remove(KEY)
-      await chrome.alarms.clear(ALARM)
+      await clearPendingState()
       throw fail()
     }
   }
@@ -117,30 +120,26 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
   let closingTabId: number | null = null
   let active: ReturnType<ResumeCallback> | undefined
   const cleanup = async (transaction: TabTransaction, restoreFocus: boolean) => {
-    if (transaction.authTabId !== null) {
-      const tabs = await chrome.tabs.query({})
-      const auth = tabs.find((tab) => tab.id === transaction.authTabId)
-      if (auth) {
-        // Ownership needs the exact recorded ID and the Chrome-maintained opener relation.
-        if (auth.openerTabId !== transaction.sourceTabId) throw fail()
-        if (restoreFocus && auth.active && auth.windowId === transaction.sourceWindowId) {
-          try {
-            if ((await chrome.windows.get(auth.windowId)).focused) {
-              const source = await chrome.tabs.get(transaction.sourceTabId)
-              if (source.windowId === transaction.sourceWindowId) {
-                await chrome.tabs.update(transaction.sourceTabId, { active: true })
-                await chrome.windows.update(source.windowId, { focused: true })
-              }
+    const auth = await findAuthTab(transaction.authTabId)
+    if (auth) {
+      // Ownership needs the exact recorded ID and the Chrome-maintained opener relation.
+      if (auth.openerTabId !== transaction.sourceTabId) throw fail()
+      if (restoreFocus && auth.active && auth.windowId === transaction.sourceWindowId) {
+        try {
+          if ((await chrome.windows.get(auth.windowId)).focused) {
+            const source = await chrome.tabs.get(transaction.sourceTabId)
+            if (source.windowId === transaction.sourceWindowId) {
+              await chrome.tabs.update(transaction.sourceTabId, { active: true })
+              await chrome.windows.update(source.windowId, { focused: true })
             }
-          } catch { /* A missing source never changes which auth tab may be closed. */ }
-        }
-        closingTabId = transaction.authTabId
-        try { await chrome.tabs.remove(transaction.authTabId) }
-        finally { closingTabId = null }
+          }
+        } catch { /* A missing source never changes which auth tab may be closed. */ }
       }
+      closingTabId = transaction.authTabId
+      try { await chrome.tabs.remove(transaction.authTabId!) }
+      finally { closingTabId = null }
     }
-    await chrome.alarms.clear(ALARM)
-    await storage.remove(KEY)
+    await clearPendingState()
     knownAuthTabId = null
   }
   const terminate = async (transaction: TabTransaction, error: unknown, waitForExchange = false) => {
@@ -164,10 +163,9 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
       await cleanup(transaction, false)
       return
     }
-    const tab = (await chrome.tabs.query({})).find((candidate) => candidate.id === transaction.authTabId)
+    const tab = await findAuthTab(transaction.authTabId)
     if (!tab || tab.openerTabId !== transaction.sourceTabId) {
-      await storage.remove(KEY)
-      await chrome.alarms.clear(ALARM)
+      await clearPendingState()
       return
     }
     knownAuthTabId = transaction.authTabId
@@ -175,12 +173,12 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
   })
   void startup.catch(() => undefined)
   const trustedSender = (sender: ExternalCallbackSender, callbackUrl: string): boolean =>
-    sender.id === undefined && sender.origin === new URL(config.redirectUri).origin &&
+    sender.id === undefined && sender.origin === callbackOrigin &&
     sender.url === callbackUrl && sender.frameId === 0 && id(sender.tab?.id)
 
   // Register synchronously at construction so Chrome can wake a suspended MV3 worker.
   chrome.runtime.onMessageExternal.addListener((message, sender, respond) => {
-    if (!record(message) || Object.keys(message).length !== 4 || message.clientId !== config.clientId ||
+    if (!isRecord(message) || Object.keys(message).length !== 4 || message.clientId !== config.clientId ||
       message.extensionId !== chrome.runtime.id ||
       message.type !== TAB_AUTH_CALLBACK || typeof message.callbackUrl !== 'string' ||
       !trustedSender(sender, message.callbackUrl)) return
@@ -194,7 +192,7 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
       const transaction = await load()
       if (requestedGeneration !== generation || !transaction || transaction.phase !== 'authorizing' ||
         transaction.authTabId !== sender.tab?.id || transaction.expiresAt <= now()) throw fail()
-      const auth = (await chrome.tabs.query({})).find((tab) => tab.id === transaction.authTabId)
+      const auth = await findAuthTab(transaction.authTabId)
       if (!auth || auth.openerTabId !== transaction.sourceTabId) throw fail()
       try {
         validateAuthorizationCallback(callbackUrl, config.redirectUri, transaction.state, config.issuer)

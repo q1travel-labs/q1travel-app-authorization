@@ -8,7 +8,13 @@ import { isInvalidToken, oauthClient, resourceRequest, type FetchPort } from './
 import type { AuthFlowLauncher, AuthRuntimeChromePort, ChromePort } from './ports.js'
 import { createSessions, publicSession, type LoginOwner } from './sessions.js'
 import { SessionRepository, sessionNamespace, type StoredTransaction, type TokenGrant } from './storage.js'
-import { browserCryptoPort } from './webCrypto.js'
+
+export const browserCryptoPort = (): CryptoPort => ({
+  randomBytes: (length) => globalThis.crypto.getRandomValues(new Uint8Array(length)),
+  sha256: async (value) => new Uint8Array(
+    await globalThis.crypto.subtle.digest('SHA-256', Uint8Array.from(value).buffer),
+  ),
+})
 
 export interface AuthRuntime {
   ready(): Promise<void>

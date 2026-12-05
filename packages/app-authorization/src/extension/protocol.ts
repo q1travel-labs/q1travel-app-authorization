@@ -16,9 +16,9 @@ export interface AuthRequest {
   readonly action: AuthAction
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
+export const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
-const exactKeys = (value: Record<string, unknown>, expected: readonly string[]) => {
+export const exactKeys = (value: Record<string, unknown>, expected: readonly string[]) => {
   const keys = Object.keys(value)
   return keys.length === expected.length && expected.every((key) => Object.hasOwn(value, key))
 }

@@ -1,6 +1,15 @@
 import { SCOPE_PATTERN } from './identity.js'
-import { protocolEndpoints } from './protocolEndpoints.js'
 import { AppAuthorizationError, AuthErrorCode } from './types.js'
+
+const protocolEndpoints = (authOrigin: string, apiOrigin: string) => ({
+  issuer: 'https://connect.q1lx.com',
+  resource: 'https://api.q1lx.com/v1',
+  identityUrl: apiOrigin + '/v1/identity',
+  authorizeUrl: authOrigin + '/oauth/authorize',
+  tokenUrl: authOrigin + '/oauth/token',
+  revokeUrl: authOrigin + '/oauth/revoke',
+  contextsUrl: authOrigin + '/oauth/contexts',
+})
 
 export interface AuthConfig {
   readonly installationId: string
