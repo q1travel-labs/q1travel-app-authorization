@@ -24,6 +24,7 @@ async function proof(key: CryptoKeyPair, url: string, method: string, time: numb
 function hasNonceChallenge(header: string): boolean {
   // A comma outside a quoted string can introduce either a scheme or its next parameter.
   const members = /((?:[^",]|"(?:[^"\\]|\\.)*")*)(?:,|$)/gyu
+  const authParam = /^[^\s=]+[ \t]*=[ \t]*(?:"(?:[^"\\]|\\.)*"|[^\s"=]+)$/u
   let dpop = false
   while (members.lastIndex < header.length) {
     const entry = members.exec(header)
@@ -31,11 +32,12 @@ function hasNonceChallenge(header: string): boolean {
     let parameter = entry[1].trim()
     const scheme = /^([^\s=]+)(?:[ \t]+([^= \t].*))?$/u.exec(parameter)
     if (scheme) {
-      dpop = scheme[1].toLowerCase() === 'dpop'
+      dpop = scheme[1].toLowerCase() === 'dpop' && scheme[2] !== undefined && authParam.test(scheme[2])
       parameter = scheme[2] ?? ''
     }
-    const error = /^error[ \t]*=[ \t]*(?:"([^"]*)"|([^\s"]+))$/iu.exec(parameter)
-    if (dpop && (error?.[1] ?? error?.[2]) === 'use_dpop_nonce') return true
+    const error = /^error[ \t]*=[ \t]*(?:"((?:[^"\\]|\\.)*)"|([^\s"]+))$/iu.exec(parameter)
+    const value = error?.[1] !== undefined ? error[1].replace(/\\(.)/gu, '$1') : error?.[2]
+    if (dpop && value === 'use_dpop_nonce') return true
   }
   return false
 }

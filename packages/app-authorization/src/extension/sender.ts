@@ -10,7 +10,7 @@ export const isTrustedExtensionSender = (
   if (sender.url === undefined) return sender.tab === undefined
   try {
     const url = new URL(sender.url)
-    return url.protocol === 'chrome-extension:' && url.hostname === extensionId
+    return url.protocol === 'chrome-extension:' && url.hostname === extensionId && url.port === ''
   } catch {
     return false
   }

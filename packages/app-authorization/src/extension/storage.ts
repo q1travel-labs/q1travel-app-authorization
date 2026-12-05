@@ -38,11 +38,13 @@ export class SessionRepository {
         open.onupgradeneeded = () => open.result.createObjectStore('sessions')
         open.onsuccess = () => resolve(open.result)
         open.onerror = () => reject(unavailable())
+        open.onblocked = () => reject(unavailable())
       })
       try {
         return await new Promise<T>((resolve, reject) => {
           const tx = db.transaction('sessions', mode, { durability: 'strict' })
           tx.onabort = () => reject(unavailable())
+          tx.onerror = () => reject(unavailable())
           const request = operation(tx.objectStore('sessions'))
           tx.oncomplete = () => resolve(request.result)
         })

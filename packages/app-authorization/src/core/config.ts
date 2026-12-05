@@ -1,3 +1,4 @@
+import { SCOPE_PATTERN } from './identity.js'
 import { protocolEndpoints } from './protocolEndpoints.js'
 import { AppAuthorizationError, AuthErrorCode } from './types.js'
 
@@ -22,7 +23,6 @@ export interface ResolvedAuthConfig extends Readonly<ReturnType<typeof protocolE
 }
 
 const CLIENT_ID_PATTERN = /^[A-Za-z0-9._~-]{1,128}$/u
-const SCOPE_PATTERN = /^[A-Za-z0-9:_-]{1,128}$/u
 
 const invalidConfiguration = (): never => {
   throw new AppAuthorizationError(AuthErrorCode.configurationInvalid)

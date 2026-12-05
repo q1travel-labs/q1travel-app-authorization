@@ -60,7 +60,10 @@ export const useAuthSession = (client: AuthClient): AuthSessionState => {
     const expectedRevision = ++revision.current
     void client.getIdentity().then(
       (next) => {
-        if (active && revision.current === expectedRevision) setSession(next)
+        if (active && revision.current === expectedRevision) {
+          setSession(next)
+          setError(null)
+        }
       },
       (reason) => {
         if (active && revision.current === expectedRevision) {

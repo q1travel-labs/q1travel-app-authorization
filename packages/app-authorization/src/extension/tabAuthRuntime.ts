@@ -275,7 +275,7 @@ export const createAdjacentTabAuthRuntimeWithDependencies = (
   }
   const startLogin = async (sourcePromise: Promise<AuthTab>, expiresAt: number, expectedGeneration: number, sourceTabId?: number): Promise<AuthSession> => {
     await startup
-    await base.ready()
+    await base.ready().catch(() => undefined)
     let operationWaiters!: NonNullable<typeof waiters>
     const result = new Promise<AuthSession>((accept, reject) => { operationWaiters = { accept, reject }; waiters = operationWaiters })
     void result.catch(() => undefined)

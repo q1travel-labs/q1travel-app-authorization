@@ -198,7 +198,22 @@ export function createAuthRuntimeWithDependencies(input: AuthConfig, options: Au
     async restore() { await settled; return publicSession(await sessions.current()) },
     async refresh() { await settled; return publicSession(await sessions.current(true)) },
     async getIdentity() { await settled; return sessions.identity() },
-    async logout() { newAttempt(); pending = undefined; return sessions.logout() },
+    async logout() {
+      const inflight = pending
+      newAttempt()
+      pending = undefined
+      let revocationError: unknown
+      if (inflight) {
+        try { await inflight } catch (error) {
+          if (error instanceof AppAuthorizationError && error.code === AuthErrorCode.revocationUnconfirmed) {
+            revocationError = error
+          }
+        }
+      }
+      await sessions.logout()
+      if (revocationError) throw revocationError
+      return publicSession()
+    },
     onSessionChange(callback) { subscribers.add(callback); return () => subscribers.delete(callback) },
     async authorizedFetch(input, init = {}) {
       const request = resourceRequest(input, init, config.apiOrigin)
