@@ -136,14 +136,14 @@ describe('historical bug property suite', () => {
         visited.add(file)
         const src = readFileSync(file, 'utf8')
         for (const match of src.matchAll(/(?:from\s*|import\s*)['"](\.[^'"]+)['"]/gu)) {
-          visit(resolve(dirname(file), match[1]))
+          visit(resolve(dirname(file), match[1].replace(/\.js$/u, '.ts')))
         }
       }
       visit(resolve(packageDirectory, entry))
       return [...visited]
     }
-    const forbiddenFiles = ['dpop.js', 'http.js', 'runtime.js', 'sessions.js', 'storage.js', 'tabAuthRuntime.js', 'listener.js']
-    for (const entry of ['dist/extension/ui.js', 'dist/react/index.js']) {
+    const forbiddenFiles = ['dpop.ts', 'http.ts', 'runtime.ts', 'sessions.ts', 'storage.ts', 'tabAuthRuntime.ts', 'listener.ts']
+    for (const entry of ['src/extension/ui.ts', 'src/react/index.ts']) {
       const files = readGraph(entry)
       for (const file of files) {
         for (const forbidden of forbiddenFiles) {
