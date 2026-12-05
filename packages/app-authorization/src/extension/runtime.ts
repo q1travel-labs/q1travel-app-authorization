@@ -88,7 +88,7 @@ export function createAuthRuntimeWithDependencies(input: AuthConfig, options: Au
     for (const subscriber of subscribers) {
       try { subscriber(structuredClone(session)) } catch { /* Observer errors cannot roll back a transaction. */ }
     }
-  })
+  }, () => signed.clearTokenCache())
 
   const context = options.authorizationContextPort
   let attempt = new AbortController()
@@ -202,6 +202,7 @@ export function createAuthRuntimeWithDependencies(input: AuthConfig, options: Au
       const inflight = pending
       newAttempt()
       pending = undefined
+      signed.clearTokenCache()
       let revocationError: unknown
       if (inflight) {
         try { await inflight } catch (error) {

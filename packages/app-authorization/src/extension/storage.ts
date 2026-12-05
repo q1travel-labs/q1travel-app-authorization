@@ -29,18 +29,46 @@ export function sessionNamespace(config: Pick<ResolvedAuthConfig, 'tokenUrl' | '
 }
 
 export class SessionRepository {
+  private connection: Promise<IDBDatabase> | undefined
   constructor(readonly name: string, private readonly database: IDBFactory) {}
 
+  private open(): Promise<IDBDatabase> {
+    if (this.connection) return this.connection
+    const opening = new Promise<IDBDatabase>((resolve, reject) => {
+      const open = this.database.open('q1travel.oauth', 1)
+      open.onupgradeneeded = () => {
+        if (!open.result.objectStoreNames?.contains('sessions')) {
+          open.result.createObjectStore('sessions')
+        }
+      }
+      open.onsuccess = () => {
+        const db = open.result
+        const release = () => {
+          if (this.connection === opening) this.connection = undefined
+        }
+        db.onversionchange = () => {
+          release()
+          db.close()
+        }
+        db.onclose = release
+        db.onabort = release
+        resolve(db)
+      }
+      const fail = () => {
+        if (this.connection === opening) this.connection = undefined
+        reject(unavailable())
+      }
+      open.onerror = fail
+      open.onblocked = fail
+    })
+    this.connection = opening
+    return opening
+  }
+
   private async transaction<T>(mode: IDBTransactionMode, operation: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
-    try {
-      const db = await new Promise<IDBDatabase>((resolve, reject) => {
-        const open = this.database.open('q1travel.oauth', 1)
-        open.onupgradeneeded = () => open.result.createObjectStore('sessions')
-        open.onsuccess = () => resolve(open.result)
-        open.onerror = () => reject(unavailable())
-        open.onblocked = () => reject(unavailable())
-      })
+    for (let attempt = 0; attempt < 2; attempt++) {
       try {
+        const db = await this.open()
         return await new Promise<T>((resolve, reject) => {
           const tx = db.transaction('sessions', mode, { durability: 'strict' })
           tx.onabort = () => reject(unavailable())
@@ -48,8 +76,14 @@ export class SessionRepository {
           const request = operation(tx.objectStore('sessions'))
           tx.oncomplete = () => resolve(request.result)
         })
-      } finally { db.close() }
-    } catch { throw unavailable() }
+      } catch (error) {
+        this.connection = undefined
+        if (attempt === 1 || (error instanceof AppAuthorizationError && error.code === AuthErrorCode.storageUnavailable)) {
+          throw unavailable()
+        }
+      }
+    }
+    throw unavailable()
   }
 
   read(): Promise<SessionRecord | undefined> {

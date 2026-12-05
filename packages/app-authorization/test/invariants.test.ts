@@ -275,6 +275,51 @@ describe('implicit invariants conformance', () => {
     await expect(repo2.read()).rejects.toMatchObject({ code: AuthErrorCode.storageUnavailable })
   })
 
+  it('SessionRepository closes and resets persistent handle on db.onversionchange, then reopens cleanly', async () => {
+    let opens = 0
+    let closes = 0
+    let currentDb: { onversionchange: (() => void) | null } | undefined
+    const versionedDb = {
+      open() {
+        opens++
+        const req = {} as IDBOpenDBRequest
+        const db = {
+          onversionchange: null as (() => void) | null,
+          onclose: null as (() => void) | null,
+          onabort: null as (() => void) | null,
+          close() { closes++ },
+          transaction() {
+            const request = { result: undefined }
+            const tx = {
+              oncomplete: null as (() => void) | null,
+              onabort: null as (() => void) | null,
+              onerror: null as (() => void) | null,
+              objectStore: () => ({ get: () => request }),
+            }
+            setTimeout(() => tx.oncomplete?.(), 0)
+            return tx
+          },
+        }
+        currentDb = db
+        setTimeout(() => {
+          ;(req as { result: unknown }).result = db
+          req.onsuccess?.(new Event('success'))
+        }, 0)
+        return req
+      },
+    } as unknown as IDBFactory
+
+    const repo = new SessionRepository(sessionNamespace(resolveAuthConfig(config)), versionedDb)
+    await repo.read()
+    await repo.read()
+    expect(opens).toBe(1)
+    expect(closes).toBe(0)
+    currentDb?.onversionchange?.()
+    expect(closes).toBe(1)
+    await repo.read()
+    expect(opens).toBe(2)
+  })
+
   it('CE-11: isTrustedExtensionSender rejects chrome-extension URLs with an explicit port', () => {
     expect(isTrustedExtensionSender({
       id: installationId,

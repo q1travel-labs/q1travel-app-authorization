@@ -18,13 +18,26 @@ export interface PreparedAuthorizationRequest {
   readonly state: string
 }
 
+const BASE64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+
 export const encodeBase64Url = (value: Uint8Array): string => {
-  let binary = ''
-  for (const byte of value) binary += String.fromCharCode(byte)
-  return btoa(binary)
-    .replaceAll('+', '-')
-    .replaceAll('/', '_')
-    .replace(/=+$/u, '')
+  let out = ''
+  let i = 0
+  const len = value.length
+  for (; i + 2 < len; i += 3) {
+    const n = (value[i] << 16) | (value[i + 1] << 8) | value[i + 2]
+    out += BASE64URL[(n >>> 18) & 63] + BASE64URL[(n >>> 12) & 63] + BASE64URL[(n >>> 6) & 63] + BASE64URL[n & 63]
+  }
+  if (i < len) {
+    const a = value[i]
+    if (i + 1 === len) {
+      out += BASE64URL[a >>> 2] + BASE64URL[(a & 3) << 4]
+    } else {
+      const b = value[i + 1]
+      out += BASE64URL[a >>> 2] + BASE64URL[((a & 3) << 4) | (b >>> 4)] + BASE64URL[(b & 15) << 2]
+    }
+  }
+  return out
 }
 
 const exactBytes = (value: Uint8Array): Uint8Array => {

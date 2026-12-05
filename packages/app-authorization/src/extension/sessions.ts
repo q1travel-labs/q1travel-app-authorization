@@ -20,7 +20,8 @@ async function sameLogin(current: StoredSession, owner: LoginOwner) {
 }
 
 export function createSessions(repository: SessionRepository, locks: LockManager,
-  oauth: ReturnType<typeof oauthClient>, now: () => number, publish: (session: AuthSession) => void) {
+  oauth: ReturnType<typeof oauthClient>, now: () => number, publish: (session: AuthSession) => void,
+  onTokenInvalidated?: () => void) {
   const lockName = 'q1travel.oauth:' + repository.name
   const locked = async <T>(fn: () => Promise<T>): Promise<T> => await locks.request(lockName, fn)
   const renewals = new Map<string, Promise<StoredSession | undefined>>()
@@ -28,6 +29,7 @@ export function createSessions(repository: SessionRepository, locks: LockManager
   let lastRotationFailure: { version: string; error: unknown; seq: number } | undefined
 
   async function clear() {
+    onTokenInvalidated?.()
     try { await repository.clear() }
     finally { publish(publicSession()) }
   }
@@ -48,6 +50,7 @@ export function createSessions(repository: SessionRepository, locks: LockManager
 
   async function rotate(previous: StoredSession) {
     const run = (async () => {
+      onTokenInvalidated?.()
       // Commit the claim without a usable refresh token before the first network write.
       await repository.write({ rotating: true, version: previous.version })
       try {
@@ -76,6 +79,17 @@ export function createSessions(repository: SessionRepository, locks: LockManager
 
   async function current(force = false) {
     const startSeq = failureSeq
+    if (!force && renewals.size === 0) {
+      return locked(async () => {
+        const latest = await usable(await repository.read())
+        if (!latest) {
+          if (lastRotationFailure && lastRotationFailure.seq > startSeq) throw lastRotationFailure.error
+          return undefined
+        }
+        if (Date.parse(latest.expiresAt) <= now()) return rotate(latest)
+        return latest
+      })
+    }
     const observed = await repository.read()
     if (!observed) return undefined
     const existing = renewals.get(observed.version)
