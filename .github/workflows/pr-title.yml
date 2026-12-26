@@ -10,3 +10,6 @@ permissions:
 jobs:
   pr-title:
     uses: q1travel-labs/.github/.github/workflows/pr-title-lint.yml@main
+    with:
+      # 组织自托管执行器不对公开仓库开放
+      runner: '"ubuntu-latest"'
