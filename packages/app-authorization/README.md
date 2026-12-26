@@ -1,9 +1,9 @@
 # @q1travel/app-authorization
 
-0.5.0 为 Chrome MV3 扩展提供 OAuth 授权码登录、PKCE S256 和 REST DPoP。包发布后，四个扩展固定使用同一版本。
+0.5.1 为 Chrome MV3 扩展提供 OAuth 授权码登录、PKCE S256 和 REST DPoP。包发布后，四个扩展固定使用同一版本。
 
 ```sh
-pnpm add --save-exact @q1travel/app-authorization@0.5.0
+pnpm add --save-exact @q1travel/app-authorization@0.5.1
 ```
 
 ## 后台装配
